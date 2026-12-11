@@ -1782,6 +1782,9 @@ Future<TtsServiceOptions?> _showNetworkDialog(
                                 );
                               } else if (kind == NetworkTtsKind.qwen) {
                                 result = QwenTtsOptions(
+                                  useRealtime: initial is QwenTtsOptions
+                                      ? initial.useRealtime
+                                      : true,
                                   id: initial?.id,
                                   enabled: true,
                                   name: name,

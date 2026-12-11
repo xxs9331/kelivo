@@ -13,12 +13,13 @@ final class SyncEngine {
   final SyncApiClient api;
   final String serverId;
   final bool Function()? isBlocked;
+  bool changed = false;
 
-  Future<void> _checkAdmission() async {
+  Future<void> _checkAdmission({bool allowStreaming = false}) async {
     if (isBlocked?.call() == true) {
       throw StateError('sync_restore_busy');
     }
-    if (await repository.syncHasStreamingMessages) {
+    if (!allowStreaming && await repository.syncHasStreamingMessages) {
       throw StateError('sync_streaming_busy');
     }
   }
@@ -28,8 +29,16 @@ final class SyncEngine {
   Future<void> sync() =>
       _running ??= _sync().whenComplete(() => _running = null);
   Future<void> _sync() async {
-    await _checkAdmission();
+    changed = false;
+    await _checkAdmission(allowStreaming: true);
     await repository.prepareSync(serverId);
+    // Upload immutable messages now; never replace local context during generation.
+    if (await repository.syncHasStreamingMessages) {
+      for (var i = 0; i < 20; i++) {
+        if (!await _push(allowStreaming: true)) break;
+      }
+      return;
+    }
     // Finish the durable in-flight request before allowing pull to replace it.
     final active = await repository.syncState('outbox');
     if (active != null) await _push();
@@ -41,8 +50,8 @@ final class SyncEngine {
     await _pull();
   }
 
-  Future<bool> _push() async {
-    await _checkAdmission();
+  Future<bool> _push({bool allowStreaming = false}) async {
+    await _checkAdmission(allowStreaming: allowStreaming);
     final batch = await repository.syncOutbox(api.deviceId);
     if (batch == null) return false;
     final response = await api.request(
@@ -54,8 +63,9 @@ final class SyncEngine {
         'records': batch['records'],
       },
     );
-    await _checkAdmission();
+    await _checkAdmission(allowStreaming: allowStreaming);
     await repository.confirmSyncOutbox(batch, response, device: api.deviceId);
+    changed = true;
     return true;
   }
 
@@ -89,6 +99,7 @@ final class SyncEngine {
       }
       await _checkAdmission();
       await repository.applySyncRecords(records, api.deviceId, cursor: next);
+      if (records.isNotEmpty) changed = true;
       cursor = next;
       if (!more) return;
     }

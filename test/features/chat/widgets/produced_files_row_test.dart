@@ -33,18 +33,27 @@ WorkspaceToolPart _write({required List<String> links, List<String>? files}) {
 }
 
 void main() {
-  test('dedupes produced files by first appearance', () {
-    final entries = collectProducedFileEntries([
-      _write(links: ['kelivo://workspace/a.txt']),
-      _write(links: ['kelivo://workspace/b.txt']),
-      _write(links: ['kelivo://workspace/a.txt']),
-    ]);
-    expect(entries.map((e) => e.dedupeKey).toList(), [
-      'kelivo://workspace/a.txt',
-      'kelivo://workspace/b.txt',
-    ]);
-  });
-
+  test(
+    'body updates reuse the summary and changed tools replace file revisions',
+    () {
+      final cache = ProducedFilesSummaryCache();
+      final first = _write(links: ['kelivo://workspace/a.txt']);
+      final parts = [first];
+      final summary = cache.update(parts);
+      expect(cache.update(parts), same(summary));
+      final second = _write(links: ['kelivo://workspace/b.txt']);
+      final updated = cache.update([
+        first,
+        second,
+        _write(links: ['kelivo://workspace/a.txt']),
+      ]);
+      expect(updated.entries.map((entry) => entry.dedupeKey), [
+        'kelivo://workspace/a.txt',
+        'kelivo://workspace/b.txt',
+      ]);
+      expect(cache.update([second]).entries.single.label, 'b.txt');
+    },
+  );
   test(
     'collects confirmed shell changes, excluding reads, logs, temp and denials',
     () {
@@ -176,36 +185,100 @@ void main() {
     expect(find.byTooltip('新文件.txt'), findsOneWidget);
   });
 
-  testWidgets('limits visible chips and shows +N', (tester) async {
-    final parts = <WorkspaceToolPart>[
-      for (var i = 0; i < 15; i++)
-        _write(links: ['kelivo://workspace/file_$i.txt']),
-    ];
-    expect(collectProducedFileEntries(parts), hasLength(15));
+  testWidgets(
+    'more files shows each file name and its parent directory',
+    (tester) async {
+      const directory =
+          '/workspace/Personal-Knowledge-Base/100-Notes/Projects/Tool-Outputs';
+      const firstParent = '$directory/first/reports';
+      const secondParent = '$directory/second/reports';
+      const windowsParent = r'C:\Users\Example\Personal-Knowledge-Base\reports';
+      const uncParent = r'\\server\share\Personal-Knowledge-Base\reports';
+      const overflowName = r'file_12\notes.txt';
+      const parentsByPath = {
+        '$firstParent/report.txt': firstParent,
+        '$secondParent/report.txt': secondParent,
+        '$windowsParent\\report.txt': windowsParent,
+        '$uncParent\\report.txt': uncParent,
+      };
+      final paths = [
+        for (var i = 0; i < 12; i++) '$directory/file_$i.txt',
+        '$directory/$overflowName',
+        ...parentsByPath.keys,
+      ];
+      final parts = [
+        _write(
+          links: [
+            for (var i = 0; i < paths.length; i++)
+              'kelivo://workspace/file_$i.txt',
+          ],
+          files: paths,
+        ),
+      ];
+      expect(collectProducedFileEntries(parts), hasLength(17));
 
-    await tester.pumpWidget(
-      ChangeNotifierProvider(
-        create: (_) => SettingsProvider(createBusinessTestPreferences()),
-        child: MaterialApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: Scaffold(
-            body: ProducedFilesRow(parts: parts, conversationId: 'c1'),
+      await tester.pumpWidget(
+        ChangeNotifierProvider(
+          create: (_) => SettingsProvider(createBusinessTestPreferences()),
+          child: MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Scaffold(
+              body: ProducedFilesRow(parts: parts, conversationId: 'c1'),
+            ),
           ),
         ),
-      ),
-    );
-    await tester.pump();
+      );
+      await tester.pump();
 
-    expect(find.byKey(ProducedFilesRow.rowKey), findsOneWidget);
-    expect(find.byKey(ProducedFilesRow.moreKey), findsOneWidget);
-    expect(find.text('+3'), findsOneWidget);
-    expect(find.text('file_0.txt'), findsOneWidget);
-    expect(find.text('file_14.txt'), findsNothing);
-    await tester.tap(find.byKey(ProducedFilesRow.moreKey));
-    await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(find.text('file_14.txt'), 300);
-    expect(find.text('file_14.txt'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-  });
+      expect(find.byKey(ProducedFilesRow.rowKey), findsOneWidget);
+      expect(find.text('+5'), findsOneWidget);
+      expect(find.text('file_0.txt'), findsOneWidget);
+      expect(find.text(directory), findsNothing);
+      expect(find.text(overflowName), findsNothing);
+      await tester.tap(find.byKey(ProducedFilesRow.moreKey));
+      await tester.pumpAndSettle();
+
+      final list = find.byType(ListView);
+      final fileName = find.descendant(
+        of: list,
+        matching: find.text(overflowName),
+      );
+      await tester.scrollUntilVisible(fileName, 250);
+      expect(fileName, findsOneWidget);
+      final uniqueFileChip = find.ancestor(
+        of: fileName,
+        matching: find.byType(WorkspaceFileChip),
+      );
+      expect(
+        find.descendant(of: uniqueFileChip, matching: find.text(directory)),
+        findsOneWidget,
+      );
+
+      for (final entry in parentsByPath.entries) {
+        final directoryLabel = find.descendant(
+          of: list,
+          matching: find.text(entry.value),
+        );
+        await tester.scrollUntilVisible(directoryLabel, 250);
+        final chip = find.ancestor(
+          of: directoryLabel,
+          matching: find.byType(WorkspaceFileChip),
+        );
+        expect(
+          find.descendant(of: chip, matching: find.text('report.txt')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: chip, matching: find.byTooltip(entry.key)),
+          findsOneWidget,
+        );
+      }
+      expect(tester.takeException(), isNull);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.iOS,
+      TargetPlatform.macOS,
+    }),
+  );
 }

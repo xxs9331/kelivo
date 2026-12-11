@@ -8,6 +8,9 @@ import '../../../l10n/app_localizations.dart';
 import '../../../shared/responsive/screen_type_helper.dart';
 import '../../../shared/widgets/ios_form_text_field.dart';
 import '../../../shared/widgets/section_card.dart';
+import '../../../shared/widgets/ios_settings_rows.dart';
+import '../../../shared/widgets/restart_app_action.dart';
+import '../../../utils/platform_utils.dart';
 import '../../scan/pages/qr_scan_page.dart';
 
 /// This short form uses the same controls on desktop and mobile.
@@ -108,6 +111,12 @@ class _SyncSettingsPageState extends State<SyncSettingsPage> {
       'invalid_pair_code' => l.syncPairExpired,
       'invalid_token' => l.syncRePair,
       'cursor_ahead' => l.syncCursorAhead,
+      'config_conflict' => l.syncConfigConflict,
+      'chat_version_conflict' => l.syncVersionConflict,
+      'server_chat_disconnected' => l.syncWriteUnavailable,
+      'attachment_unavailable' ||
+      'asset_too_large' ||
+      'asset_transfer_failed' => l.syncAssetUnavailable,
       'sync_streaming_busy' || 'sync_restore_busy' => l.syncBusy,
       _ => l.syncUnavailable,
     };
@@ -127,6 +136,17 @@ class _SyncSettingsPageState extends State<SyncSettingsPage> {
               ),
             SectionCard(
               children: [
+                IgnorePointer(
+                  ignoring: !p.ready || p.changingScope,
+                  child: IosSwitchRow(
+                    label: l.syncChats,
+                    subtitle: p.syncChats
+                        ? l.syncChatsEnabledHint
+                        : l.syncConfigOnlyHint,
+                    value: p.syncChats,
+                    onChanged: p.setSyncChats,
+                  ),
+                ),
                 IosFormTextField(
                   label: l.syncServer,
                   controller: _server,
@@ -162,6 +182,31 @@ class _SyncSettingsPageState extends State<SyncSettingsPage> {
             ),
             const SizedBox(height: 12),
             Text(l.syncScope),
+            if (p.paired)
+              Wrap(
+                children: [
+                  TextButton(
+                    onPressed: p.busy
+                        ? null
+                        : () => p.syncConfiguration(upload: true),
+                    child: Text(l.syncUploadConfig),
+                  ),
+                  TextButton(
+                    onPressed: p.busy
+                        ? null
+                        : () => p.syncConfiguration(upload: false),
+                    child: Text(l.syncDownloadConfig),
+                  ),
+                ],
+              ),
+            if (p.configurationPending) ...[
+              Text(l.syncConfigPending),
+              TextButton(
+                onPressed: () =>
+                    requestAppRestart(context, PlatformUtils.restartApp),
+                child: Text(l.syncConfigRestart),
+              ),
+            ],
             const SizedBox(height: 16),
             Text(status),
             if (p.lastSync != null)

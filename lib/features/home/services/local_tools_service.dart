@@ -3,12 +3,19 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:math_expressions/math_expressions.dart';
 
 import '../../../core/models/assistant.dart';
 import '../../../core/models/health_data_type.dart';
+import '../../../core/services/browser/browser_tools_service.dart';
+import 'calculator_service.dart';
 
 typedef TextToSpeechStarter = Future<void> Function(String text);
+
+const phoneControlPrompt = '''
+本次已提供 phone_control 手机控制工具，可以在用户授权范围内读取屏幕、打开应用、点击、输入和滑动。用户明确要求操作手机时，应使用本次提供的工具执行，不能仅因自己是对话模型而声称没有操作能力。通话中的操作入口会交给同一后台工具流程执行。
+只依据本次实际工具结果说明进度和完成情况。没有调用工具不能说“查了”“已经打开”“不存在”；启动请求已发送不代表应用到了前台。open_app 只有 success 和 verified_foreground 都为 true 才确认前台打开；screen_readable 为 false 只表示已打开但内容读不到，read_error 是读取失败原因，不能把它说成没打开。只有 DEVICE_LOCKED 或 diagnostics.device_locked 为 true 才要求解锁，只有明确的权限错误才要求授权；读屏失败不能猜成锁屏、熄屏或权限没给。APP_NOT_FOREGROUND、NO_VISIBLE_CONTENT、空节点或其他工具错误表示未确认或暂时无法读取，不能据此断言联系人不存在。
+用户纠正语音识别的姓名时接受更正，不把之前的转写当成用户真实说法；缺少收件人、消息正文等必要信息时先简短确认。发送消息、提交评价、购买、删除等操作沿用既有确认规则，不因开启工具而跳过授权。
+''';
 
 class LocalToolNames {
   const LocalToolNames._();
@@ -23,6 +30,7 @@ class LocalToolNames {
   static const String calendarCreate = 'calendar_create';
   static const String currentLocation = 'get_current_location';
   static const String phoneControl = 'phone_control';
+  static const String browser = BrowserToolsService.toolName;
   static const String weather = 'get_weather';
   static const String healthSummary = 'get_health_summary';
   static const String remindersQuery = 'reminders_query';
@@ -40,6 +48,7 @@ class LocalToolNames {
     calendarCreate,
     currentLocation,
     phoneControl,
+    browser,
     weather,
     healthSummary,
     remindersQuery,
@@ -405,6 +414,14 @@ class LocalToolsService {
   /// assistant "Local tools" tab.
   static bool isAvailableOnThisPlatform(String name) {
     switch (name) {
+      case LocalToolNames.browser:
+        return !kIsWeb &&
+            const {
+              TargetPlatform.android,
+              TargetPlatform.iOS,
+              TargetPlatform.macOS,
+              TargetPlatform.windows,
+            }.contains(defaultTargetPlatform);
       case LocalToolNames.phoneControl:
         return DeviceLocalTools.phoneControlSupported;
       case LocalToolNames.screenTime:
@@ -435,6 +452,8 @@ class LocalToolsService {
 
   static Map<String, dynamic> definitionFor(String name) {
     switch (name) {
+      case LocalToolNames.browser:
+        return BrowserToolsService.getToolDefinition();
       case LocalToolNames.phoneControl:
         return _phoneControlDefinition;
       case LocalToolNames.timeInfo:
@@ -610,6 +629,14 @@ class LocalToolsService {
           'not checked against screen content, so read again if the screen may '
           'have moved on. '
           'list_apps discovers launchable package names; open_app opens one. '
+          'open_app succeeds only after verifying a focused, visible target '
+          'application window. verified_foreground confirms the app opened; '
+          'screen_readable separately reports whether a snapshot is available. '
+          'If false, read_error explains the read failure; the app is still open. '
+          'APP_NOT_FOREGROUND means launch was not confirmed; NO_VISIBLE_CONTENT '
+          'means the screen could not be read, not that a contact is absent. '
+          'Only DEVICE_LOCKED or diagnostics.device_locked=true confirms a lock. '
+          'Do not guess lock or permission state from an unreadable screen. '
           'System navigation: back, home, recents, notifications, quick_settings. '
           'Ask the user to enable this service if unavailable; never change '
           'permissions yourself. Before sending messages, purchasing, deleting '
@@ -725,7 +752,9 @@ class LocalToolsService {
     'function': {
       'name': LocalToolNames.askUser,
       'description':
-          'Ask the user one or more short choice questions when you need clarification, additional information, or a decision before continuing. Supports single-choice and multi-choice questions. The UI will provide Other and Skip options automatically, so do not include those options yourself.',
+          'Ask the user one or more short questions when you need clarification, additional information, or a decision before continuing. Supports single-choice, multi-choice, and free-form input. '
+          'The options field is optional: omit it for free-form input such as a path, date, name, or short description. The UI then shows a text input field, and the entered text is returned in the answer value. Provide options when the user is choosing between clear alternatives. '
+          'The UI will provide Other and Skip options automatically, so do not include those options yourself.',
       'parameters': {
         'type': 'object',
         'properties': {
@@ -746,12 +775,13 @@ class LocalToolsService {
                 'type': {
                   'type': 'string',
                   'enum': ['single', 'multi'],
-                  'description': 'Answer type: single choice or multi choice.',
+                  'description':
+                      'Answer type: single choice or multi choice. Defaults to single. For free-form input, omit this field or use single.',
                 },
                 'options': {
                   'type': 'array',
                   'description':
-                      'Suggested options for the user to choose from.',
+                      'Optional suggested choices. Omit this field when the user should enter free-form text.',
                   'items': {'type': 'string'},
                 },
               },
@@ -769,7 +799,10 @@ class LocalToolsService {
     'function': {
       'name': LocalToolNames.calculate,
       'description':
-          'Evaluate a mathematical expression. Supports: + - * / ^ % !, sin() cos() tan() sqrt() ln() abs() floor() ceil() sgn(), log(base, value), constants pi e. Example: "5!", "sin(pi/4)", "log(2, 8)", "floor(3.7)"',
+          'Evaluate a mathematical expression. Decimal/integer arithmetic, division, integer powers, factorial, modulo and rounding use exact rational arithmetic. '
+          'Repeating decimal outputs and calculations using pi, e, roots, non-integer powers, or transcendental functions are marked approximate and rounded to 15 significant digits. '
+          'Supports: + - * / ^ % !, sin() cos() tan() (radians), sqrt() ln() abs() floor() ceil() sgn(), log(base, value), constants pi e. '
+          'Example: "5!", "sin(pi/4)", "log(2, 8)", "floor(3.7)"',
       'parameters': {
         'type': 'object',
         'properties': {
@@ -1258,19 +1291,12 @@ class LocalToolsService {
     }
 
     try {
-      final parsed = GrammarParser().parse(expression);
-      final result = parsed.evaluate(EvaluationType.REAL, ContextModel());
-      if (!result.isFinite) {
-        return jsonEncode({
-          'error': 'math_error',
-          'message':
-              'The result is not a finite number. Please check your expression (e.g. division by zero).',
-        });
-      }
       return jsonEncode({
         'expression': expression,
-        'result': result.toString(),
+        ...CalculatorService.evaluate(expression),
       });
+    } on CalculatorException catch (e) {
+      return jsonEncode({'error': 'math_error', 'message': e.message});
     } catch (e) {
       return jsonEncode({
         'error': 'parse_error',

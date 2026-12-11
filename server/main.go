@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -56,7 +57,13 @@ type pushResponse struct {
 	Time       int64     `json:"serverTimeUs"`
 }
 
-type service struct{ db *sql.DB }
+type service struct {
+	db             *sql.DB
+	mu             sync.Mutex
+	changed        chan struct{}
+	eventSlots     chan struct{}
+	assetDirectory string
+}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS devices (
@@ -124,7 +131,7 @@ func openService(path string) (*service, error) {
 	if _, err = db.Exec("INSERT OR IGNORE INTO meta VALUES ('server_id',?)", secret()); err != nil {
 		return fail(err)
 	}
-	return &service{db}, nil
+	return &service{db: db, changed: make(chan struct{}), eventSlots: make(chan struct{}, 32), assetDirectory: path + ".assets"}, nil
 }
 
 func secret() string {
@@ -141,6 +148,12 @@ func now() int64           { return time.Now().UTC().UnixMicro() }
 func (s *service) pairCode() (string, error) {
 	code := secret()[:16]
 	_, err := s.db.Exec("INSERT OR REPLACE INTO meta VALUES ('pair_hash',?),('pair_expiry',?)", hash(code), strconv.FormatInt(now()+int64(5*time.Minute/time.Microsecond), 10))
+	return code, err
+}
+
+func (s *service) recoveryCode() (string, error) {
+	code := secret()
+	_, err := s.db.Exec("INSERT OR REPLACE INTO meta VALUES ('recovery_pair_hash',?)", hash(code))
 	return code, err
 }
 
@@ -193,9 +206,16 @@ func (s *service) routes() http.Handler {
 		jsonResponse(w, 200, map[string]any{"code": code, "expiresIn": 300})
 	}))
 	m.HandleFunc("POST /v1/changes", s.authorize(s.push))
+	m.HandleFunc("POST /v1/chat/activate", s.authorize(s.activateChat))
+	m.HandleFunc("POST /v1/chat/commit", s.authorize(s.commitChat))
+	m.HandleFunc("PUT /v1/assets/{hash}", s.authorize(s.putAsset))
+	m.HandleFunc("GET /v1/assets/{hash}", s.authorize(s.getAsset))
 	m.HandleFunc("GET /v1/changes", s.authorize(s.pull))
 	m.HandleFunc("GET /v1/snapshot", s.authorize(s.snapshot))
 	m.HandleFunc("GET /v1/state", s.authorize(s.state))
+	m.HandleFunc("GET /v1/events", s.authorize(s.events))
+	m.HandleFunc("GET /v1/config", s.authorize(s.configuration))
+	m.HandleFunc("PUT /v1/config", s.authorize(s.configuration))
 	m.HandleFunc("GET /v1/devices", s.authorize(s.devices))
 	m.HandleFunc("DELETE /v1/devices/{deviceId}", s.authorize(s.revoke))
 	return m
@@ -277,6 +297,14 @@ func (s *service) claim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
+	var recoveryHash string
+	err = tx.QueryRow("SELECT value FROM meta WHERE key='recovery_pair_hash'").Scan(&recoveryHash)
+	if err != nil && err != sql.ErrNoRows {
+		apiError(w, 500, "server_error")
+		return
+	}
+	suppliedHash := hash(strings.TrimSpace(req.Code))
+	recovery := recoveryHash == suppliedHash
 	var code string
 	var expiry int64
 	var serverID string
@@ -286,13 +314,13 @@ func (s *service) claim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = tx.QueryRow("SELECT value FROM meta WHERE key='pair_expiry'").Scan(&expiry)
-	if code != hash(strings.TrimSpace(req.Code)) || expiry < now() {
+	if !recovery && (code != suppliedHash || expiry < now()) {
 		apiError(w, 401, "invalid_pair_code")
 		return
 	}
 	token := secret()
 	_, err = tx.Exec("INSERT INTO devices VALUES (?,?,?,?,?,NULL) ON CONFLICT(device_id) DO UPDATE SET name=excluded.name,platform=excluded.platform,token_hash=excluded.token_hash,revoked_at=NULL", req.ID, req.Name, req.Platform, hash(token), now())
-	if err == nil {
+	if err == nil && !recovery {
 		_, err = tx.Exec("DELETE FROM meta WHERE key IN ('pair_hash','pair_expiry')")
 	}
 	if err == nil {
@@ -306,6 +334,7 @@ func (s *service) claim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jsonResponse(w, 200, map[string]any{"deviceToken": token, "serverId": serverID, "serverTimeUs": now()})
+	s.notify()
 }
 
 func scanRecord(row interface{ Scan(...any) error }) (record, error) {
@@ -368,6 +397,11 @@ func (s *service) push(w http.ResponseWriter, r *http.Request, device string) {
 		return
 	}
 	defer tx.Rollback()
+	var mode string
+	if err := tx.QueryRow("SELECT value FROM meta WHERE key='chat_mode'").Scan(&mode); err != sql.ErrNoRows && (err != nil || mode == "server") {
+		apiError(w, 409, "server_authoritative")
+		return
+	}
 	var oldHash, oldResponse string
 	err = tx.QueryRow("SELECT request_hash,response FROM push_receipts WHERE device_id=? AND change_id=?", device, req.ChangeID).Scan(&oldHash, &oldResponse)
 	if err == nil {
@@ -385,6 +419,7 @@ func (s *service) push(w http.ResponseWriter, r *http.Request, device string) {
 		return
 	}
 	out := pushResponse{Applied: []receipt{}, Superseded: []receipt{}, Time: now()}
+	changed := false
 	for _, incoming := range req.Records {
 		old, e := scanRecord(tx.QueryRow("SELECT "+columns+" FROM records WHERE kind=? AND id=?", incoming.Kind, incoming.ID))
 		if e != nil && e != sql.ErrNoRows {
@@ -422,6 +457,7 @@ func (s *service) push(w http.ResponseWriter, r *http.Request, device string) {
 			return
 		}
 		out.Applied = append(out.Applied, receipt{incoming.Kind, incoming.ID, incoming.Seq, "applied", nil})
+		changed = true
 	}
 	if err = tx.QueryRow("SELECT COALESCE(MAX(server_seq),0) FROM changes").Scan(&out.Cursor); err != nil {
 		apiError(w, 500, "server_error")
@@ -437,6 +473,9 @@ func (s *service) push(w http.ResponseWriter, r *http.Request, device string) {
 	if err != nil {
 		apiError(w, 500, "server_error")
 		return
+	}
+	if changed {
+		s.notify()
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -581,6 +620,68 @@ func (s *service) revoke(w http.ResponseWriter, r *http.Request, _ string) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+	s.notify()
+}
+
+func (s *service) notify() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
+// Notifications carry only a cursor; clients still apply durable changes atomically.
+func (s *service) events(w http.ResponseWriter, r *http.Request, device string) {
+	select {
+	case s.eventSlots <- struct{}{}:
+		defer func() { <-s.eventSlots }()
+	default:
+		apiError(w, 429, "too_many_connections")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	controller := http.NewResponseController(w)
+	write := func(value string) bool {
+		_ = controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		if _, err := io.WriteString(w, value); err != nil {
+			return false
+		}
+		return controller.Flush() == nil
+	}
+	heartbeat := time.NewTicker(20 * time.Second)
+	defer heartbeat.Stop()
+	last := int64(-1)
+	for {
+		// Subscribe before reading the cursor so a concurrent commit cannot be lost.
+		s.mu.Lock()
+		signal := s.changed
+		s.mu.Unlock()
+		var active int
+		if s.db.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM devices WHERE device_id=? AND token_hash=? AND revoked_at IS NULL", device, hash(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))).Scan(&active) != nil || active == 0 {
+			return
+		}
+		var cursor int64
+		if s.db.QueryRowContext(r.Context(), "SELECT COALESCE(MAX(server_seq),0) FROM changes").Scan(&cursor) != nil {
+			return
+		}
+		if cursor > last {
+			if !write(fmt.Sprintf("event: changes\ndata: %d\n\n", cursor)) {
+				return
+			}
+			last = cursor
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-signal:
+		case <-heartbeat.C:
+			if !write(": keepalive\n\n") {
+				return
+			}
+		}
+	}
 }
 
 func main() {
@@ -610,6 +711,20 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Println(code)
+		return
+	}
+	if flag.NArg() == 1 && flag.Arg(0) == "recovery-code" {
+		code, err := s.recoveryCode()
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(code)
+		return
+	}
+	if flag.NArg() == 1 && flag.Arg(0) == "revoke-recovery-code" {
+		if _, err := s.db.Exec("DELETE FROM meta WHERE key='recovery_pair_hash'"); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 	if flag.NArg() != 0 {

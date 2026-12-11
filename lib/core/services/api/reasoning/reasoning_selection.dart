@@ -8,7 +8,11 @@ ReasoningRequest selectReasoningRequest({
   required ProviderConfig config,
   required String modelId,
   Assistant? assistant,
+  bool voiceConversation = false,
 }) {
+  if (voiceConversation) {
+    return ReasoningRequest.off;
+  }
   return settings.reasoningChoiceFor(config.id, modelId) ??
       assistant?.reasoning ??
       ReasoningRequest(

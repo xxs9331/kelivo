@@ -1,7 +1,11 @@
+import '../../../support/markdown_render_helpers.dart';
 import "../../../support/business_test_harness.dart";
 import 'dart:ui';
 
 import 'package:Kelivo/core/models/chat_message.dart';
+import 'package:Kelivo/core/models/context_operation.dart';
+import 'package:Kelivo/core/models/context_compression_task.dart';
+import 'package:Kelivo/core/models/compress_context_options.dart';
 import 'package:Kelivo/core/providers/assistant_provider.dart';
 import 'package:Kelivo/core/providers/settings_provider.dart';
 import 'package:Kelivo/core/providers/tts_provider.dart';
@@ -27,6 +31,122 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
   });
+
+  testWidgets('copied summaries do not repeat a compression divider', (
+    tester,
+  ) async {
+    final key = GlobalKey<_PrependingMessageListHarnessState>();
+    await tester.pumpWidget(_PrependingMessageListHarness(key: key));
+    await tester.pumpAndSettle();
+    final state = key.currentState!;
+    final summary = ChatMessage(
+      id: 'copied-summary',
+      role: 'user',
+      content: 'Summary carried into a new conversation.',
+      conversationId: 'conversation-1',
+      timestamp: DateTime(2026),
+    );
+    final tail = ChatMessage(
+      id: 'retained-turn',
+      role: 'user',
+      content: 'Continue from here.',
+      conversationId: 'conversation-1',
+    );
+    final copied = ContextOperation.fromJson(
+      ContextOperation.forCopiedSummary(summary, keepUserMessages: 1).toJson(),
+    );
+    state.replaceMessages([summary, tail]);
+    state.updateContext(null, [copied]);
+    await tester.pumpAndSettle();
+    final divider = find.byKey(ValueKey('context-node-${copied.id}'));
+    expect(find.byKey(ValueKey(summary.id)), findsOneWidget);
+    expect(find.byKey(ValueKey(tail.id)), findsOneWidget);
+    expect(divider, findsNothing);
+    expect(
+      ContextHistory.resolve(
+        [summary, tail],
+        [copied],
+        limit: 1,
+      ).map((m) => m.content),
+      [summary.content, tail.content],
+    );
+
+    // A different, edited summary still needs its own operation entry.
+    state.updateContext(null, [copied.copyWith(summary: 'Edited summary')]);
+    await tester.pumpAndSettle();
+    expect(divider, findsOneWidget);
+    await tester.tap(divider);
+    expect(state.openedOperations, 1);
+
+    // Branches remap operation and message IDs independently.
+    final forkedSummary = summary.copyWith(
+      id: 'fork-summary',
+      groupId: 'fork-summary',
+    );
+    final forked = copied.remap(
+      groups: {summary.id: forkedSummary.id},
+      operations: {copied.id: 'fork-operation'},
+      messages: {summary.id: forkedSummary.id},
+    );
+    state.replaceMessages([forkedSummary, tail]);
+    state.updateContext(null, [forked]);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('context-node-fork-operation')),
+      findsNothing,
+    );
+    expect(find.byKey(ValueKey(forkedSummary.id)), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'completed compression replaces its task and survives window reloads',
+    (tester) async {
+      final key = GlobalKey<_PrependingMessageListHarnessState>();
+      await tester.pumpWidget(_PrependingMessageListHarness(key: key));
+      await tester.pumpAndSettle();
+      final state = key.currentState!;
+      final messages = state.messages.take(2).toList();
+      state.replaceMessages(messages);
+      final task = ContextCompressionTask(
+        id: 'job',
+        conversationId: 'conversation-1',
+        options: const CompressContextOptions(
+          mode: CompressContextLimitMode.keepRecent,
+          keepUserMessages: 1,
+        ),
+        phase: CompressionPhase.summarizing,
+      )..anchorGroupId = messages.first.id;
+      state.updateContext(task, []);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('context-task-job')), findsOneWidget);
+      final operation = ContextOperation(
+        id: 'job',
+        kind: ContextOperationKind.compress,
+        anchorGroupId: messages.first.id,
+        appliedAfterGroupId: messages.last.id,
+        sourceGroups: [messages.first.id],
+        dependencies: const [],
+        createdAt: DateTime(2026),
+        summary: 'summary',
+      );
+      task.phase = CompressionPhase.completed;
+      state.updateContext(task, [operation]);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('context-task-job')), findsNothing);
+      final node = find.byKey(const ValueKey('context-node-job'));
+      expect(node, findsOneWidget);
+      await tester.tap(node);
+      expect(state.openedOperations, 1);
+      state.replaceMessages([messages.last]);
+      await tester.pumpAndSettle();
+      expect(node, findsNothing);
+      state.replaceMessages(messages);
+      await tester.pumpAndSettle();
+      expect(node, findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'conversation footer follows the final message and scrolls away with history',
@@ -476,7 +596,13 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('updated after nested reasoning scroll'), findsOneWidget);
+    expect(
+      renderedParagraphsWith(
+        'updated after nested reasoning scroll',
+        exact: true,
+      ),
+      hasLength(1),
+    );
 
     scrollController.dispose();
     listController.dispose();
@@ -567,17 +693,32 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('initial stream content'), findsOneWidget);
-    expect(find.text('updated while dragging'), findsNothing);
+    expect(
+      renderedParagraphsWith('initial stream content', exact: true),
+      hasLength(1),
+    );
+    expect(
+      renderedParagraphsWith('updated while dragging', exact: true),
+      isEmpty,
+    );
 
     await tester.pump(const Duration(milliseconds: 220));
-    expect(find.text('initial stream content'), findsOneWidget);
-    expect(find.text('updated while dragging'), findsNothing);
+    expect(
+      renderedParagraphsWith('initial stream content', exact: true),
+      hasLength(1),
+    );
+    expect(
+      renderedParagraphsWith('updated while dragging', exact: true),
+      isEmpty,
+    );
 
     await gesture.up();
     await tester.pump(const Duration(milliseconds: 220));
 
-    expect(find.text('updated while dragging'), findsOneWidget);
+    expect(
+      renderedParagraphsWith('updated while dragging', exact: true),
+      hasLength(1),
+    );
 
     scrollController.dispose();
     listController.dispose();
@@ -678,12 +819,18 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('updated while still near bottom'), findsNothing);
+    expect(
+      renderedParagraphsWith('updated while still near bottom', exact: true),
+      isEmpty,
+    );
 
     await gesture.up();
     await tester.pump(const Duration(milliseconds: 220));
     expect(userIntentCalls, 1);
-    expect(find.text('updated while still near bottom'), findsOneWidget);
+    expect(
+      renderedParagraphsWith('updated while still near bottom', exact: true),
+      hasLength(1),
+    );
 
     scrollController.dispose();
     listController.dispose();
@@ -775,12 +922,21 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('initial wheel stream content'), findsOneWidget);
-    expect(find.text('updated while wheel scrolling'), findsNothing);
+    expect(
+      renderedParagraphsWith('initial wheel stream content', exact: true),
+      hasLength(1),
+    );
+    expect(
+      renderedParagraphsWith('updated while wheel scrolling', exact: true),
+      isEmpty,
+    );
 
     await tester.pump(const Duration(milliseconds: 220));
 
-    expect(find.text('updated while wheel scrolling'), findsOneWidget);
+    expect(
+      renderedParagraphsWith('updated while wheel scrolling', exact: true),
+      hasLength(1),
+    );
 
     scrollController.dispose();
     listController.dispose();
@@ -1281,6 +1437,20 @@ class _PrependingMessageListHarnessState
   final listController = ListController();
   final processingFilesMessageId = ValueNotifier<String?>(null);
   final removingSlotIds = <String>{};
+  ContextCompressionTask? contextTask;
+  List<ContextOperation> contextOperations = [];
+  int openedOperations = 0;
+
+  void updateContext(
+    ContextCompressionTask? task,
+    List<ContextOperation> operations,
+  ) {
+    setState(() {
+      contextTask = task;
+      contextOperations = operations;
+    });
+  }
+
   late List<ChatMessage> messages = <ChatMessage>[
     for (var index = 0; index < 30; index++)
       ChatMessage(
@@ -1402,6 +1572,11 @@ class _PrependingMessageListHarnessState
         home: Scaffold(
           appBar: AppBar(),
           body: MessageListView(
+            contextTask: contextTask,
+            contextTaskRevision:
+                '${contextTask?.phase}:${contextTask?.anchorGroupId}',
+            contextOperations: contextOperations,
+            onOpenContextOperation: (_) => openedOperations++,
             scrollController: scrollController,
             listController: listController,
             messages: messages,

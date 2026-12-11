@@ -60,6 +60,24 @@ class ModelDisplayInfo {
   return (providerKey: providerKey, modelId: modelId);
 }
 
+/// Voice overrides leave the ordinary chat's model selection unchanged.
+({String? providerKey, String? modelId}) resolveVoiceModel(
+  SettingsProvider settings, {
+  Conversation? conversation,
+  Assistant? assistant,
+  bool thinking = false,
+}) {
+  final selected =
+      (thinking ? settings.voiceThinkingModel : null) ??
+      settings.voiceConversationModel;
+  return selected ??
+      resolveChatModel(
+        settings,
+        conversation: conversation,
+        assistant: assistant,
+      );
+}
+
 /// Extracts model display information from settings, conversation and assistant.
 ///
 /// This consolidates the repeated pattern of resolving the active model and

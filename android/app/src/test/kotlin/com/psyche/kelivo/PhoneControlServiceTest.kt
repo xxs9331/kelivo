@@ -3,11 +3,15 @@ package com.psyche.kelivo
 import android.app.Application
 import android.accessibilityservice.AccessibilityService
 import android.app.KeyguardManager
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.ResolveInfo
 import android.graphics.Rect
 import android.os.Looper
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
@@ -40,6 +44,8 @@ class PhoneControlServiceTest {
             query?.invoke()
             return super.getRootInActiveWindow()
         }
+        @Implementation override fun getWindows(): List<AccessibilityWindowInfo> =
+            super.getWindows().map { AccessibilityWindowInfo.obtain(it) }
     }
     private lateinit var service: PhoneControlService
     private lateinit var root: AccessibilityNodeInfo
@@ -121,9 +127,93 @@ class PhoneControlServiceTest {
         assertEquals("NO_WINDOW", call("read_screen").getString("error"))
     }
 
+    @Test fun invisibleWindowCannotBeReportedAsAnEmptySuccessfulScreen() {
+        root.isVisibleToUser = false
+        val result = call("read_screen")
+        assertEquals("NO_VISIBLE_CONTENT", result.getString("error"))
+        assertFalse(result.has("snapshot_id"))
+    }
+
+    private fun launchableApp() {
+        val info = ResolveInfo().apply {
+            activityInfo = ActivityInfo().apply {
+                packageName = "example.app"
+                name = "example.app.MainActivity"
+            }
+        }
+        shadowOf(service.packageManager).addResolveInfoForIntent(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_INFO).setPackage("example.app"), info)
+    }
+
+    private fun focusedWindow(focused: Boolean = true) {
+        val window = AccessibilityWindowInfo.obtain()
+        shadowOf(window).apply {
+            setType(AccessibilityWindowInfo.TYPE_APPLICATION)
+            setFocused(focused)
+            setActive(focused)
+            setBoundsInScreen(Rect(0, 0, 100, 100))
+            setRoot(root)
+        }
+        shadowOf(service).setWindows(listOf(window))
+    }
+
+    @Test fun launchRequestWithoutFocusedTargetDoesNotReportSuccess() {
+        launchableApp()
+        focusedWindow(false)
+        val result = call(JSONObject().put("action", "open_app").put("package_name", "example.app"))
+        assertEquals(result.toString(), "APP_NOT_FOREGROUND", result.getString("error"))
+        assertFalse(result.optBoolean("success"))
+        assertNotNull(shadowOf(service).nextStartedActivity)
+    }
+
+    @Test fun foregroundAppCanBeConfirmedEvenWhenItsContentIsUnreadable() {
+        launchableApp()
+        focusedWindow()
+        root.isVisibleToUser = false
+        val result = call(JSONObject().put("action", "open_app").put("package_name", "example.app"))
+        assertTrue(result.toString(), result.optBoolean("success"))
+        assertTrue(result.optBoolean("verified_foreground"))
+        assertFalse(result.optBoolean("screen_readable", true))
+        assertEquals("NO_VISIBLE_CONTENT", result.getString("read_error"))
+        assertEquals(0, result.getJSONObject("diagnostics").getInt("node_count"))
+        assertFalse(result.getJSONObject("diagnostics").getBoolean("device_locked"))
+    }
+
+    @Test fun focusedApplicationIsReadInsteadOfTheKeyboardActiveRoot() {
+        clickable(root)
+        focusedWindow()
+        shadowOf(service).setRootInActiveWindow(node("Keyboard").apply { packageName = "example.keyboard" })
+        val result = call("read_screen")
+        assertEquals("example.app", result.getString("package_name"))
+        assertEquals("Screen", result.getJSONArray("nodes").getJSONObject(0).getString("text"))
+        assertClicked(call(action("tap", result).put("node_id", "n0")), root)
+    }
+
+    @Test fun confirmedAppReadUsesTheSameWindowEvenWithoutAnActiveRoot() {
+        launchableApp()
+        focusedWindow()
+        shadowOf(service).setRootInActiveWindow(null)
+        val result = call(JSONObject().put("action", "open_app").put("package_name", "example.app"))
+        assertTrue(result.toString(), result.optBoolean("success"))
+        assertTrue(result.optBoolean("screen_readable"))
+        assertEquals("example.app", result.getString("package_name"))
+    }
+
+    @Test fun openedAppReturnsVerifiedForegroundAndUsableSnapshot() {
+        launchableApp()
+        focusedWindow()
+        val result = call(JSONObject().put("action", "open_app").put("package_name", "example.app"))
+        assertTrue(result.toString(), result.optBoolean("success"))
+        assertTrue(result.optBoolean("verified_foreground"))
+        assertEquals("example.app", result.getString("package_name"))
+        assertTrue(result.getJSONArray("nodes").length() > 0)
+    }
+
     @Test fun lockedPhoneCannotReadOrAct() {
         shadowOf(service.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(true)
-        assertEquals("DEVICE_LOCKED", call("read_screen").getString("error"))
+        val result = call("read_screen")
+        assertEquals("DEVICE_LOCKED", result.getString("error"))
+        assertTrue(result.getJSONObject("diagnostics").getBoolean("device_locked"))
         assertEquals("DEVICE_LOCKED", call("home").getString("error"))
         assertTrue(shadowOf(service).globalActionsPerformed.isEmpty())
     }

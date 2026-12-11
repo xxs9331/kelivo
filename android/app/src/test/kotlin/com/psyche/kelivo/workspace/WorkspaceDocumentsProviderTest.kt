@@ -37,7 +37,7 @@ import java.nio.file.Files
 import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [28], manifest = Config.NONE)
+@Config(sdk = [28], manifest = Config.NONE, shadows = [SharedPathFileObserverShadow::class])
 class WorkspaceDocumentsProviderTest {
     private lateinit var appData: File
     private lateinit var database: SQLiteDatabase

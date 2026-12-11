@@ -1,3 +1,4 @@
+import '../../../desktop/desktop_context_menu.dart';
 import '../utils/prompt_injection_selection.dart';
 import 'dart:async';
 
@@ -28,6 +29,7 @@ import 'package:Kelivo/theme/app_semantic_colors.dart';
 import '../../../shared/widgets/section_card.dart';
 import '../../../theme/app_font_weights.dart';
 import 'tools_sheet_row.dart';
+import '../../browser/browser_navigation.dart';
 
 /// Row that opens the session skills picker, and pushes the skills library on
 /// a long press.
@@ -36,6 +38,7 @@ const Key sessionSkillsKey = ValueKey<String>('bottom-tools-session-skills');
 class BottomToolsSheet extends StatelessWidget {
   const BottomToolsSheet({
     super.key,
+    this.extraActions = const [],
     this.onCamera,
     this.onPhotos,
     this.onUpload,
@@ -46,6 +49,7 @@ class BottomToolsSheet extends StatelessWidget {
     this.onClose,
   });
 
+  final List<DesktopContextMenuItem> extraActions;
   final VoidCallback? onCamera;
   final VoidCallback? onPhotos;
   final VoidCallback? onUpload;
@@ -143,6 +147,35 @@ class BottomToolsSheet extends StatelessWidget {
                       l10n: l10n,
                       roundedAction: roundedAction,
                     ),
+                    for (final item in extraActions)
+                      ToolsSheetRow(
+                        icon: item.icon ?? Lucide.Settings,
+                        label: item.label,
+                        selected: item.checked,
+                        onTap: item.onTap == null
+                            ? null
+                            : () {
+                                onClose?.call();
+                                item.onTap!();
+                              },
+                      ),
+                    ToolsSheetRow(
+                      key: const ValueKey('bottom-tools-browser'),
+                      icon: Lucide.AppWindow,
+                      label: l10n.browserTitle,
+                      onTap: () {
+                        final navigatorContext = Navigator.of(context).context;
+                        onClose?.call();
+                        unawaited(
+                          openBrowserPage(
+                            navigatorContext,
+                            conversationId: conversationId,
+                            assistantId: assistantId,
+                          ),
+                        );
+                      },
+                    ),
+                    const SizedBox(height: 12),
                     _LearningAndClearSection(
                       clearLabel: clearLabel,
                       onClear: onClear,

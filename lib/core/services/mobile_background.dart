@@ -274,6 +274,10 @@ class MobileBackgroundCoordinator extends ChangeNotifier
     'terminal': terminal,
     'labels': {
       'app': 'Kelivo',
+      'voiceCall': _l10n?.voiceConversationStart ?? 'Voice conversation',
+      'voiceCallBackground':
+          _l10n?.voiceConversationBackground ?? 'Call active · Tap to return',
+      'hangUp': _l10n?.voiceConversationStop ?? 'End call',
       'working': _l10n?.backgroundWorking ?? 'Working',
       'tasks': _l10n?.backgroundTasks ?? 'Tasks',
       'stop': _l10n?.backgroundStopTasks ?? 'Stop tasks',

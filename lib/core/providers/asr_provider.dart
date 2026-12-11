@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:typed_data';
 
 import '../services/mobile_background.dart';
@@ -6,6 +7,7 @@ import '../services/mobile_background.dart';
 import 'package:flutter/foundation.dart';
 
 import '../services/asr/asr_audio_capture.dart';
+import '../services/asr/phone_voice_detector.dart';
 import '../services/asr/asr_service_options.dart';
 import '../services/asr/cloud_asr_service.dart';
 import '../services/asr/sherpa_asr_service.dart';
@@ -38,13 +40,21 @@ class AsrProvider extends ChangeNotifier {
     CloudAsrService? cloudService,
     SherpaAsrService? sherpaService,
     AsrAudioCaptureFactory? audioCaptureFactory,
+    AsrAudioCaptureFactory? voiceAudioCaptureFactory,
+    Future<PhoneVoiceDetector> Function(int)? voiceDetectorFactory,
     CloudAsrSessionStarter? cloudSessionStarter,
     LocalAsrTranscriber? localTranscriber,
     LocalModelInstalledChecker? localModelInstalledChecker,
   }) : _settingsProvider = settingsProvider,
        _systemService = systemService ?? SystemAsrService(),
        _audioCaptureFactory =
-           audioCaptureFactory ?? (() => RecordAsrAudioCapture()) {
+           audioCaptureFactory ?? (() => RecordAsrAudioCapture()),
+       _voiceAudioCaptureFactory =
+           voiceAudioCaptureFactory ??
+           audioCaptureFactory ??
+           (() => RecordAsrAudioCapture(voiceProcessing: true)),
+       _voiceDetectorFactory =
+           voiceDetectorFactory ?? SileroPhoneVoiceDetector.create {
     final cloud = cloudService ?? CloudAsrService();
     final sherpa = sherpaService ?? SherpaAsrService();
     _cloudSessionStarter = cloudSessionStarter ?? cloud.startSession;
@@ -68,6 +78,8 @@ class AsrProvider extends ChangeNotifier {
   final SettingsProvider? _settingsProvider;
   final SystemAsrService _systemService;
   final AsrAudioCaptureFactory _audioCaptureFactory;
+  final AsrAudioCaptureFactory _voiceAudioCaptureFactory;
+  final Future<PhoneVoiceDetector> Function(int) _voiceDetectorFactory;
   late final CloudAsrSessionStarter _cloudSessionStarter;
   late final LocalAsrTranscriber _localTranscriber;
   late final LocalModelInstalledChecker _localModelInstalledChecker;
@@ -83,12 +95,16 @@ class AsrProvider extends ChangeNotifier {
   bool _disposed = false;
   int _generation = 0;
   String _transcript = '';
+  bool _transcriptFinal = false;
   String? _error;
   double _soundLevel = 0;
+  final Stopwatch _voiceClock = Stopwatch()..start();
+  Duration? _lastVoiceFrame;
 
   AsrSessionState get state => _state;
   AsrServiceOptions? get activeService => _activeService;
   String get transcript => _transcript;
+  bool get isTranscriptFinal => _transcriptFinal;
   String? get error => _error;
   double get soundLevel => _soundLevel;
   bool get isActive =>
@@ -96,6 +112,26 @@ class AsrProvider extends ChangeNotifier {
       _state == AsrSessionState.listening ||
       _state == AsrSessionState.transcribing;
   bool get isListening => _state == AsrSessionState.listening;
+  bool get isStandby => _session?.standby == true;
+  bool get isVoiceDetected {
+    final frame = _lastVoiceFrame;
+    if (frame == null ||
+        _voiceClock.elapsed - frame > const Duration(milliseconds: 300)) {
+      return false;
+    }
+    return _session?.voiceDetected ?? (_soundLevel >= 0.08);
+  }
+
+  /// Requests permission without starting microphone capture.
+  Future<bool> requestVoicePermission(AsrServiceOptions? options) async {
+    if (options is SystemAsrOptions) return checkSystemAvailability();
+    final capture = _voiceAudioCaptureFactory();
+    try {
+      return await capture.hasPermission();
+    } finally {
+      await capture.dispose();
+    }
+  }
 
   bool canUse(AsrServiceOptions? options) {
     if (options == null || !options.isConfigured) return false;
@@ -146,7 +182,12 @@ class AsrProvider extends ChangeNotifier {
 
   /// Starts a session. A null [options] records without recognition; such a
   /// session can only end through [finishAudio].
-  Future<void> start(AsrServiceOptions? options) async {
+  Future<void> start(
+    AsrServiceOptions? options, {
+    bool voiceConversation = false,
+    bool standby = false,
+    Duration? silenceTimeout,
+  }) async {
     _ensureNotDisposed();
     if (isActive) throw StateError('An ASR session is already active.');
     if (options != null && !options.isConfigured) {
@@ -154,14 +195,17 @@ class AsrProvider extends ChangeNotifier {
     }
 
     final session = _AsrSession(++_generation, options);
+    session.standby = standby;
     _session = session;
     // A failed session may still be cleaning up; it no longer owns the state.
     _ending = null;
     _activeService = options;
     _state = AsrSessionState.connecting;
     _transcript = '';
+    _transcriptFinal = false;
     _error = null;
     _soundLevel = 0;
+    _lastVoiceFrame = null;
     notifyListeners();
 
     try {
@@ -177,14 +221,30 @@ class AsrProvider extends ChangeNotifier {
       if (options is SystemAsrOptions) {
         if (!await _claimCaptureAudio(session)) return;
         final started = await _systemService.start(
+          // Hands-free turns end on a pause, including when speech crosses one minute.
+          listenFor: silenceTimeout == null
+              ? SystemAsrService.defaultListenFor
+              : null,
+          pauseFor: silenceTimeout,
           localeId: options.localeId.trim().isEmpty ? null : options.localeId,
-          onTranscript: (text, _) {
+          onTranscript: (text, isFinal) {
             if (!_isCurrent(session)) return;
-            _transcript = text.trim();
+            final value = text.trim();
+            _transcriptFinal = isFinal;
+            if (value.isEmpty) {
+              notifyListeners();
+              return;
+            }
+            _transcript =
+                session.ignoredSystemPrefix.isNotEmpty &&
+                    value.startsWith(session.ignoredSystemPrefix)
+                ? value.substring(session.ignoredSystemPrefix.length).trim()
+                : value;
             notifyListeners();
           },
           onSoundLevel: (level) {
             if (!_isCurrent(session)) return;
+            _lastVoiceFrame = _voiceClock.elapsed;
             _soundLevel = _normalizeSystemLevel(level);
             notifyListeners();
           },
@@ -218,7 +278,9 @@ class AsrProvider extends ChangeNotifier {
         return;
       }
 
-      final capture = _audioCaptureFactory();
+      final capture = voiceConversation
+          ? _voiceAudioCaptureFactory()
+          : _audioCaptureFactory();
       session.capture = capture;
       final hasPermission = await capture.hasPermission();
       if (!_isCurrent(session)) return;
@@ -226,7 +288,17 @@ class AsrProvider extends ChangeNotifier {
         throw StateError('Microphone permission was not granted.');
       }
 
-      if (options != null && options is! SherpaOnnxAsrOptions) {
+      session.sampleRate = _sampleRateOf(options);
+      if (voiceConversation) {
+        final detector = await _voiceDetectorFactory(session.sampleRate);
+        if (!_isCurrent(session)) {
+          detector.dispose();
+          return;
+        }
+        session.voiceDetector = detector;
+        session.voiceDetected = false;
+      }
+      if (!standby && options != null && options is! SherpaOnnxAsrOptions) {
         final cloud = await _cloudSessionStarter(options);
         if (!_isCurrent(session)) {
           await _cancelStaleCloudSession(cloud);
@@ -247,7 +319,6 @@ class AsrProvider extends ChangeNotifier {
         );
       }
 
-      session.sampleRate = _sampleRateOf(options);
       if (!await _claimCaptureAudio(session)) return;
       final stream = await capture.start(sampleRate: session.sampleRate);
       if (!_isCurrent(session)) {
@@ -260,8 +331,15 @@ class AsrProvider extends ChangeNotifier {
       session.captureSubscription = stream.listen(
         (chunk) {
           if (!_isCurrent(session)) return;
+          _lastVoiceFrame = _voiceClock.elapsed;
           _soundLevel = normalizedPcm16Level(chunk);
-          session.pcm.add(chunk);
+          try {
+            session.voiceDetected = session.voiceDetector?.accept(chunk);
+            session.addPcm(chunk);
+          } catch (error) {
+            unawaited(_failSession(session, error));
+            return;
+          }
           final cloud = session.cloud;
           if (cloud != null) {
             session.writeTail = session.writeTail
@@ -299,6 +377,75 @@ class AsrProvider extends ChangeNotifier {
     }
   }
 
+  /// Promote the same microphone session, preserving the first syllables.
+  Future<void> activateStandby({
+    bool discardBufferedAudio = false,
+    String ignoredTranscriptPrefix = '',
+  }) {
+    _ensureNotDisposed();
+    final session = _session;
+    if (session == null) return Future<void>.value();
+    if (!session.standby) return session.activation ?? Future<void>.value();
+    return session.activation = _activateStandby(
+      session,
+      discardBufferedAudio: discardBufferedAudio,
+      ignoredTranscriptPrefix: ignoredTranscriptPrefix,
+    );
+  }
+
+  Future<void> _activateStandby(
+    _AsrSession session, {
+    required bool discardBufferedAudio,
+    required String ignoredTranscriptPrefix,
+  }) async {
+    session.standby = false;
+    if (!discardBufferedAudio) {
+      for (final chunk in session.preRoll) {
+        session.pcm.add(chunk);
+      }
+    }
+    session.preRoll.clear();
+    session.preRollBytes = 0;
+    if (session.options is SystemAsrOptions) {
+      session.ignoredSystemPrefix = discardBufferedAudio
+          ? _transcript
+          : ignoredTranscriptPrefix;
+      if (discardBufferedAudio) {
+        _transcript = '';
+      } else if (session.ignoredSystemPrefix.isNotEmpty &&
+          _transcript.startsWith(session.ignoredSystemPrefix)) {
+        _transcript = _transcript
+            .substring(session.ignoredSystemPrefix.length)
+            .trim();
+      }
+      return;
+    }
+    final options = session.options;
+    if (options != null && options is! SherpaOnnxAsrOptions) {
+      try {
+        final cloud = await _cloudSessionStarter(options);
+        if (!_isCurrent(session)) {
+          await _cancelStaleCloudSession(cloud);
+          return;
+        }
+        session.cloud = cloud;
+        session.partialSubscription = cloud.partialTranscripts.listen((text) {
+          if (!_isCurrent(session)) return;
+          _transcript = text.trim();
+          notifyListeners();
+        }, onError: (Object error) => unawaited(_failSession(session, error)));
+        final prefix = session.pcm.toBytes();
+        session.writeTail = cloud
+            .addPcm16(prefix)
+            .catchError((Object error) => _failSession(session, error));
+        await session.writeTail;
+      } catch (error) {
+        await _failSession(session, error);
+        rethrow;
+      }
+    }
+  }
+
   Future<String> finish() async {
     _ensureNotDisposed();
     final session = _session;
@@ -315,6 +462,9 @@ class AsrProvider extends ChangeNotifier {
         await _finishSystemSession(session);
       } else {
         await session.stopCapture();
+        if (!_isCurrent(session)) return '';
+        // Recognition may still be connecting when the user finishes speaking.
+        await session.activation;
         if (!_isCurrent(session)) return '';
         // Read after the stream closed so the last chunks' writes are included.
         await session.writeTail;
@@ -490,6 +640,8 @@ class AsrProvider extends ChangeNotifier {
   }) async {
     if (session.released) return;
     session.released = true;
+    session.voiceDetector?.dispose();
+    session.voiceDetector = null;
     try {
       await session.captureSubscription?.cancel();
       await session.partialSubscription?.cancel();
@@ -564,6 +716,7 @@ class AsrProvider extends ChangeNotifier {
     null => 16000,
     SherpaOnnxAsrOptions() => options.sampleRate,
     OpenAiRealtimeAsrOptions() => options.sampleRate,
+    AudioTranscriptionAsrOptions() => options.sampleRate,
     DashScopeAsrOptions() => options.sampleRate,
     QwenAudioAsrOptions() => options.sampleRate,
     VolcengineAsrOptions() => 16000,
@@ -575,6 +728,10 @@ class AsrProvider extends ChangeNotifier {
 
   static double _normalizeSystemLevel(double value) {
     if (!value.isFinite) return 0;
+    // Android forwards RecognitionListener RMS, while Apple reports dBFS.
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return (value / 12).clamp(0.0, 1.0).toDouble();
+    }
     if (value <= 0) return ((value + 60) / 60).clamp(0.0, 1.0).toDouble();
     return (value / 12).clamp(0.0, 1.0).toDouble();
   }
@@ -608,6 +765,12 @@ final class _AsrSession {
   final int generation;
   final AsrServiceOptions? options;
   final BytesBuilder pcm = BytesBuilder(copy: false);
+  final Queue<Uint8List> preRoll = Queue<Uint8List>();
+  int preRollBytes = 0;
+  bool standby = false;
+  String ignoredSystemPrefix = '';
+  PhoneVoiceDetector? voiceDetector;
+  bool? voiceDetected;
   int sampleRate = 0;
   AsrAudioCapture? capture;
   CloudAsrSession? cloud;
@@ -616,9 +779,30 @@ final class _AsrSession {
   Completer<void>? captureDone;
   // Cloud writes of this recording only; never shared with the next one.
   Future<void> writeTail = Future<void>.value();
+  Future<void>? activation;
   String? audioOwner;
   bool finishing = false;
   bool released = false;
+
+  void addPcm(Uint8List chunk) {
+    if (!standby) {
+      pcm.add(chunk);
+      return;
+    }
+    preRoll.add(chunk);
+    preRollBytes += chunk.length;
+    final maximum = (sampleRate * 2 * 1600 ~/ 1000) ~/ 2 * 2;
+    while (preRollBytes > maximum) {
+      final first = preRoll.removeFirst();
+      final excess = preRollBytes - maximum;
+      if (first.length > excess) {
+        preRoll.addFirst(Uint8List.sublistView(first, excess));
+        preRollBytes -= excess;
+      } else {
+        preRollBytes -= first.length;
+      }
+    }
+  }
 
   Future<void> stopCapture() async {
     await capture?.stop();

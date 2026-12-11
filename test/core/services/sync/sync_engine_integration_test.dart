@@ -126,6 +126,13 @@ void main() {
       await ea.sync();
       await eb.sync();
       await ea.sync();
+      expect(ea.changed, isTrue);
+      await ea.sync();
+      expect(
+        ea.changed,
+        isFalse,
+        reason: 'an idle poll must not refresh chat UI',
+      );
       final rowsA = await da
           .customSelect(
             'SELECT id,message_order FROM message_rows ORDER BY message_order',
@@ -150,6 +157,26 @@ void main() {
       await eb.sync();
       expect(await b.getMessage('a1'), isNull);
       expect(await b.getMessage('b1'), isNotNull);
+      await da.customStatement(
+        "INSERT INTO message_rows(id,conversation_id,role,timestamp,message_order,is_streaming) VALUES ('live-reply','c','assistant',1000,100,1)",
+      );
+      await da.customStatement(
+        "INSERT INTO message_rows(id,conversation_id,role,timestamp,message_order) VALUES ('live-question','c','user',999,99)",
+      );
+      await ea.sync();
+      await eb.sync();
+      expect(
+        await b.getMessage('live-question'),
+        isNotNull,
+        reason: 'send the user message before generation finishes',
+      );
+      expect(await b.getMessage('live-reply'), isNull);
+      await da.customStatement(
+        "UPDATE message_rows SET is_streaming=0 WHERE id='live-reply'",
+      );
+      await ea.sync();
+      await eb.sync();
+      expect(await b.getMessage('live-reply'), isNotNull);
       await a.deleteConversation('c');
       await ea.sync();
       await eb.sync();

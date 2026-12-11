@@ -14,11 +14,13 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -190,7 +192,8 @@ class PhoneControlService : AccessibilityService() {
             ensureActive()
             if (getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
                 clearSnapshot()
-                complete(error("DEVICE_LOCKED", "Ask the user to unlock the phone before continuing."))
+                complete(error("DEVICE_LOCKED", "Ask the user to unlock the phone before continuing.")
+                    .put("diagnostics", screenDiagnostics()))
                 return
             }
             val args = JSONObject(json)
@@ -207,7 +210,7 @@ class PhoneControlService : AccessibilityService() {
                         clearSnapshot()
                         ensureActive()
                         startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        complete(JSONObject().put("success", true).put("package_name", name))
+                        complete(confirmOpenedApp(name))
                     }
                 }
                 "back", "home", "recents", "notifications", "quick_settings" -> {
@@ -249,13 +252,75 @@ class PhoneControlService : AccessibilityService() {
         getSystemService(WindowManager::class.java).defaultDisplay.getRealSize(it)
     }
 
-    private fun readScreen(): JSONObject {
+    private fun confirmOpenedApp(name: String): JSONObject {
+        // Android can accept a launch request without bringing the app forward.
+        var diagnostics = screenDiagnostics()
+        repeat(20) {
+            ensureActive()
+            val currentWindows = windows
+            val focused = currentWindows.firstOrNull {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused
+            }
+            var root = focused?.root
+            try {
+                diagnostics = screenDiagnostics(root)
+                val bounds = Rect()
+                focused?.getBoundsInScreen(bounds)
+                val size = screenSize()
+                if (root != null && root.packageName?.toString() == name &&
+                    Rect.intersects(bounds, Rect(0, 0, size.x, size.y))) {
+                    val verifiedRoot = root
+                    root = null
+                    val screen = readScreen(verifiedRoot)
+                    if (screen.has("error")) {
+                        return JSONObject().put("success", true).put("verified_foreground", true)
+                            .put("package_name", name).put("screen_readable", false)
+                            .put("read_error", screen.getString("error"))
+                            .put("diagnostics", screen.getJSONObject("diagnostics"))
+                    }
+                    return screen.put("success", true).put("verified_foreground", true)
+                        .put("screen_readable", true)
+                }
+            } finally {
+                root?.recycle()
+                currentWindows.forEach { it.recycle() }
+            }
+            Thread.sleep(100)
+        }
+        return error("APP_NOT_FOREGROUND", "Launch was requested but the target app was not verified in the foreground. Do not claim it opened or assume the device is locked.")
+            .put("diagnostics", diagnostics)
+    }
+
+    private fun applicationRoot(): AccessibilityNodeInfo? {
+        val currentWindows = windows
+        try {
+            val applicationWindow = currentWindows.firstOrNull {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused
+            } ?: currentWindows.firstOrNull {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive
+            }
+            return if (applicationWindow != null) applicationWindow.root else rootInActiveWindow
+        } finally {
+            currentWindows.forEach { it.recycle() }
+        }
+    }
+
+    private fun screenDiagnostics(root: AccessibilityNodeInfo? = null) = JSONObject()
+        .put("device_locked", getSystemService(KeyguardManager::class.java).isKeyguardLocked)
+        .put("screen_on", getSystemService(PowerManager::class.java).isInteractive)
+        .put("package_name", root?.packageName?.toString() ?: JSONObject.NULL)
+        .put("window_id", root?.windowId ?: -1)
+        .put("node_count", 0)
+        .put("visited_nodes", 0)
+
+    private fun readScreen(root: AccessibilityNodeInfo? = applicationRoot()): JSONObject {
         clearSnapshot()
         val started = SystemClock.uptimeMillis()
         val change = latestChange
         ensureActive()
-        val root = rootInActiveWindow
-            ?: return error("NO_WINDOW", "No accessible window is available. Ask the user to open the target app, then retry.")
+        if (root == null) return error("NO_WINDOW", "No accessible application window is available. Do not assume the device is locked.")
+            .put("diagnostics", screenDiagnostics())
+        val diagnostics = screenDiagnostics(root)
         val id = UUID.randomUUID().toString()
         val output = JSONArray()
         val size = screenSize()
@@ -333,6 +398,12 @@ class PhoneControlService : AccessibilityService() {
         snapshotPackage = root.packageName?.toString()
         visit(root, 0, null)
         ensureActive()
+        diagnostics.put("node_count", output.length()).put("visited_nodes", visited)
+        if (output.length() == 0) {
+            clearSnapshot()
+            return error("NO_VISIBLE_CONTENT", "No visible screen content was available. Retry after the interface settles. Do not assume the device is locked or a contact is absent.")
+                .put("diagnostics", diagnostics)
+        }
         snapshotId = id
         snapshotTime = SystemClock.elapsedRealtime()
         snapshotEventTime = started
@@ -343,6 +414,7 @@ class PhoneControlService : AccessibilityService() {
         return JSONObject().put("snapshot_id", id).put("package_name", snapshotPackage)
             .put("width", size.x).put("height", size.y).put("nodes", output)
             .put("truncated", truncated)
+            .put("diagnostics", diagnostics)
     }
 
     // Node actions target the node object, not its coordinates. Bounds are left
@@ -369,7 +441,7 @@ class PhoneControlService : AccessibilityService() {
         if (snapshotId == null || args.optString("snapshot_id") != snapshotId ||
             SystemClock.elapsedRealtime() - snapshotTime > 30000 || screenSize() != snapshotSize) return false
         ensureActive()
-        val root = rootInActiveWindow ?: return false
+        val root = applicationRoot() ?: return false
         val sameWindow = try {
             root.windowId == snapshotWindow && root.packageName?.toString() == snapshotPackage
         } finally { root.recycle() }

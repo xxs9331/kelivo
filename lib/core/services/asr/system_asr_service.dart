@@ -65,7 +65,7 @@ abstract interface class SystemAsrBackend {
 
   Future<void> listen({
     required String? localeId,
-    required Duration listenFor,
+    required Duration? listenFor,
     required Duration pauseFor,
     required SystemAsrTranscriptCallback onTranscript,
     required SystemAsrSoundLevelCallback onSoundLevel,
@@ -119,7 +119,7 @@ class SpeechToTextSystemAsrBackend implements SystemAsrBackend {
   @override
   Future<void> listen({
     required String? localeId,
-    required Duration listenFor,
+    required Duration? listenFor,
     required Duration pauseFor,
     required SystemAsrTranscriptCallback onTranscript,
     required SystemAsrSoundLevelCallback onSoundLevel,
@@ -210,6 +210,8 @@ class SystemAsrService {
   /// unavailable; an already active session is a programming error.
   Future<bool> start({
     String? localeId,
+    Duration? listenFor = defaultListenFor,
+    Duration? pauseFor,
     required SystemAsrTranscriptCallback onTranscript,
     required SystemAsrSoundLevelCallback onSoundLevel,
     required SystemAsrErrorCallback onError,
@@ -242,8 +244,8 @@ class SystemAsrService {
       _state = SystemAsrState.listening;
       await _backend.listen(
         localeId: localeId,
-        listenFor: defaultListenFor,
-        pauseFor: defaultPauseFor,
+        listenFor: listenFor,
+        pauseFor: pauseFor ?? defaultPauseFor,
         onTranscript: _handleTranscript,
         onSoundLevel: _handleSoundLevel,
       );

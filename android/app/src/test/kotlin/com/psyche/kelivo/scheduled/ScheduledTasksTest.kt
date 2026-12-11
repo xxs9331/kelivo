@@ -88,6 +88,18 @@ class ScheduledTasksTest {
         assertEquals("interrupted", stored().getJSONArray("runs").getJSONObject(0).getString("status"))
         assertFalse(app.backgroundRuntime.shouldRunService())
     }
+    @Test fun startupClaimsTodaysUndeliveredAlarmOnceEvenWhenBroadcastArrivesLater() {
+        val messenger = setup()
+        messenger.call("save", task())
+        val due = System.currentTimeMillis()
+        prefs.edit().putString("task:a", stored().put("nextRunAt", due).toString()).commit()
+        messenger.call("ready")
+        app.scheduledTasks.fire("a", due)
+        messenger.call("ready")
+        assertEquals(1, stored().getJSONArray("runs").length())
+        assertTrue(stored().getLong("nextRunAt") > due)
+    }
+
     @Test fun staleFinishedCallbackCannotFinishAnotherRun() {
         val m = setup(); m.call("save", task()); m.call("runNow", mapOf("id" to "a"))
         m.call("finish", mapOf("runId" to "stale", "status" to "completed"))

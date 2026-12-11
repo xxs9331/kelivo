@@ -2,19 +2,25 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io' as io;
 import 'dart:ui' as ui;
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
 
-import '../../shared/widgets/markdown_line_lexer.dart';
+import '../services/tts/tts_text_selection.dart';
 import '../database/business_preferences.dart';
 import '../services/tts/network_tts.dart';
+import '../services/tts/qwen_realtime_tts.dart';
+import '../services/tts/realtime_pcm_player.dart';
+import '../services/asr/asr_audio_capture.dart' show pcm16MonoToWav;
 import '../services/mobile_background.dart';
 import '../services/tts/tts_playback_models.dart';
 import '../services/tts/tts_text_chunker.dart';
+import '../services/tts/tts_stream_buffer.dart';
 
 String ttsAudioFileExtensionForMime(String? mime) {
   switch ((mime ?? '').toLowerCase()) {
@@ -57,6 +63,36 @@ class TtsProvider extends ChangeNotifier {
   bool _previewPlaying = false;
   late FlutterTts _tts;
   final AudioPlayer _player = AudioPlayer();
+  final RealtimePcmPlayer _pcmPlayer;
+  final Future<QwenRealtimeTtsSession> Function(QwenTtsOptions)
+  _realtimeConnector;
+  QwenRealtimeTtsSession? _realtimeSession;
+  Future<QwenRealtimeTtsSession>? _realtimeReady;
+  Future<void>? _realtimeAudio;
+  BytesBuilder _realtimeBytes = BytesBuilder(copy: false);
+  Timer? _pcmPositionTimer;
+  bool _realtimeActive = false;
+  bool voiceConversationActive = false;
+  bool _voiceReplyAwaitingMessage = false;
+  String _voicePreamblePrefix = '';
+  String _voiceReplyContent = '';
+  final Set<String> _interruptedVoiceMessages = {};
+  bool get hasStartedVoiceReply => _speechStarted;
+  RealtimePcmPlayer get voicePcmPlayer => _pcmPlayer;
+  bool get supportsVoiceBargeIn => _pcmPlayer.supported;
+  String get spokenText => _lastReplayContent ?? '';
+
+  Future<void> setVoiceConversation(bool enabled) async {
+    voiceConversationActive = enabled;
+    if (!enabled) _interruptedVoiceMessages.clear();
+    if (_pcmPlayer.supported) await _pcmPlayer.setVoiceConversation(enabled);
+  }
+
+  Future<void> startVoiceConversationBackground() async {
+    if (_pcmPlayer.supported) {
+      await _pcmPlayer.startVoiceConversationBackground();
+    }
+  }
 
   final List<TtsTextChunk> _chunks = <TtsTextChunk>[];
   final Map<int, Future<NetworkTtsResult>> _networkCache =
@@ -93,6 +129,15 @@ class TtsProvider extends ChangeNotifier {
   Duration _pendingNetworkSeekOffset = Duration.zero;
   Completer<void>? _speakingCompleter;
   Completer<void>? _networkChunkCompleter;
+  String? _speechMessageId;
+  TtsStreamBuffer _speechBuffer = TtsStreamBuffer();
+  String _speechSpokenText = '';
+  bool _speechInputOpen = false;
+  bool _speechCancelled = false;
+  bool _speechStarted = false;
+  int _speechEpoch = 0;
+  Future<void> _speechUpdates = Future<void>.value();
+  Completer<void>? _speechReady;
 
   StreamSubscription<void>? _playerCompleteSub;
   StreamSubscription<Duration>? _playerPositionSub;
@@ -122,6 +167,9 @@ class TtsProvider extends ChangeNotifier {
   bool get isAvailable => _initialized;
   bool get isSpeaking => _isSpeaking || _previewPlaying;
   bool get isPaused => _isPaused;
+  bool get hasPendingSpeech =>
+      isSpeaking || _speechInputOpen || _realtimeActive;
+  bool get canSeek => !_realtimeActive;
   bool get usingNetwork => _usingNetwork;
   String? get error => _error;
   double get speechRate => _speechRate;
@@ -132,12 +180,31 @@ class TtsProvider extends ChangeNotifier {
   TtsPlaybackState get playbackState => _playbackState;
   Duration get seekStep => _seekStep;
   bool get canSaveNetworkAudio =>
-      _lastReplayNetworkService != null && _chunks.isNotEmpty;
+      _lastReplayNetworkService != null &&
+      _chunks.isNotEmpty &&
+      !_realtimeActive;
 
   TtsProvider({
     required this.preferences,
     MobileBackgroundCoordinator? background,
-  }) : _background = background ?? MobileBackgroundCoordinator.instance {
+    RealtimePcmPlayer? pcmPlayer,
+    Future<QwenRealtimeTtsSession> Function(QwenTtsOptions)? realtimeConnector,
+  }) : _background = background ?? MobileBackgroundCoordinator.instance,
+       _pcmPlayer = pcmPlayer ?? RealtimePcmPlayer(),
+       _realtimeConnector =
+           realtimeConnector ?? QwenRealtimeTtsSession.connect {
+    _pcmPlayer.onInterrupted = () {
+      if (_realtimeActive) {
+        final session = _sessionId;
+        unawaited(
+          pause().catchError((Object error) => _failRealtime(session, error)),
+        );
+      }
+    };
+    _pcmPlayer.onCallInterrupted = () {
+      voiceConversationActive = false;
+      notifyListeners();
+    };
     _init();
   }
 
@@ -161,6 +228,8 @@ class TtsProvider extends ChangeNotifier {
 
       _bindTtsHandlers();
       _bindAudioPlayerHandlers();
+      // A sentence boundary must not destroy and recreate the Android player.
+      await _player.setReleaseMode(ReleaseMode.stop);
 
       await _kickEngine();
       await _ensureBound(timeout: const Duration(seconds: 5));
@@ -203,7 +272,7 @@ class TtsProvider extends ChangeNotifier {
       _updatePlaybackState(status: TtsPlaybackStatus.playing);
     });
     _tts.setProgressHandler((text, start, end, word) {
-      if (_usingNetwork || _chunks.isEmpty) return;
+      if (_usingNetwork || _currentChunkIndex >= _chunks.length) return;
       final chunk = _chunks[_currentChunkIndex];
       final spokenEnd = (_currentChunkTextOffset + end)
           .clamp(0, chunk.text.length)
@@ -227,12 +296,12 @@ class TtsProvider extends ChangeNotifier {
       _completeNetworkChunk();
     });
     _playerPositionSub = _player.onPositionChanged.listen((position) {
-      if (!_usingNetwork || _chunks.isEmpty) return;
+      if (!_usingNetwork || _currentChunkIndex >= _chunks.length) return;
       _currentChunkPosition = position;
       _updatePositionFromCurrentChunk();
     });
     _playerDurationSub = _player.onDurationChanged.listen((duration) {
-      if (!_usingNetwork || _chunks.isEmpty) return;
+      if (!_usingNetwork || _currentChunkIndex >= _chunks.length) return;
       _currentChunkDuration = duration;
       _updatePositionFromCurrentChunk();
     });
@@ -442,6 +511,7 @@ class TtsProvider extends ChangeNotifier {
     String text, {
     bool flush = true,
     bool waitForCompletion = true,
+    bool plainText = false,
   }) async {
     if (!_initialized) return;
     final selected = await _getSelectedNetworkService();
@@ -451,26 +521,264 @@ class TtsProvider extends ChangeNotifier {
         networkService: selected,
         flush: flush,
         waitForCompletion: waitForCompletion,
+        plainText: plainText,
       );
     }
     return _speakQueued(
       text,
       flush: flush,
       waitForCompletion: waitForCompletion,
+      plainText: plainText,
     );
   }
 
-  Future<void> speakSystem(String text, {bool flush = true}) async {
+  Future<void> speakSystem(
+    String text, {
+    bool flush = true,
+    bool plainText = false,
+  }) async {
     if (!_initialized) return;
-    return _speakQueued(text, flush: flush);
+    return _speakQueued(text, flush: flush, plainText: plainText);
+  }
+
+  /// [content] is the entire current reply, not a token delta. Completion only
+  /// closes input; synthesis and playback never block model generation.
+  Future<void> beginVoiceReply() {
+    _voicePreamblePrefix = '';
+    _voiceReplyContent = '';
+    _voiceReplyAwaitingMessage = false;
+    final ready = enqueueSpeech('voice-preamble-${const Uuid().v4()}', '');
+    _voiceReplyAwaitingMessage = true;
+    return ready;
+  }
+
+  /// A local acknowledgement shares the eventual reply's voice and audio queue.
+  Future<void> speakVoicePreamble(String text) async {
+    final epoch = _speechEpoch;
+    while (true) {
+      final pending = _speechUpdates;
+      await pending;
+      if (epoch != _speechEpoch ||
+          _speechCancelled ||
+          !voiceConversationActive) {
+        return;
+      }
+      if (identical(pending, _speechUpdates)) break;
+    }
+    if (_speechStarted ||
+        _speechBuffer.hasConsumedText ||
+        _voicePreamblePrefix.isNotEmpty ||
+        _speechMessageId == null) {
+      return;
+    }
+    _voicePreamblePrefix = '$text\n\n';
+    await enqueueSpeech(_speechMessageId!, _voiceReplyContent);
+  }
+
+  Future<void> enqueueSpeech(
+    String messageId,
+    String content, {
+    bool complete = false,
+  }) {
+    if (!_initialized) return Future<void>.value();
+    if (voiceConversationActive &&
+        _interruptedVoiceMessages.contains(messageId)) {
+      return Future<void>.value();
+    }
+    if (voiceConversationActive &&
+        _voiceReplyAwaitingMessage &&
+        _speechMessageId != messageId &&
+        !_speechCancelled) {
+      _speechMessageId = messageId;
+      _voiceReplyAwaitingMessage = false;
+    }
+    if (_speechMessageId != messageId) {
+      _voicePreamblePrefix = '';
+      _voiceReplyContent = '';
+      _voiceReplyAwaitingMessage = false;
+      _sessionId++;
+      _speechInputOpen = false;
+      _wakeSpeechQueue();
+      _stopInternal(updateState: true, cancelSpeechInput: false);
+      _speechMessageId = messageId;
+      _speechBuffer = TtsStreamBuffer();
+      _speechSpokenText = '';
+      _speechCancelled = false;
+      _speechStarted = false;
+      _speechInputOpen = true;
+      _speechEpoch++;
+      final epoch = _speechEpoch;
+      _speechUpdates = _speechUpdates.then((_) async {
+        if (epoch == _speechEpoch) await _stopPlaybackEngines();
+      });
+    }
+    _voiceReplyContent = content;
+    final epoch = _speechEpoch;
+    return _speechUpdates = _speechUpdates
+        .then((_) async {
+          if (epoch != _speechEpoch || _speechCancelled) return;
+          final service = _speechStarted
+              ? _lastReplayNetworkService
+              : await _getSelectedNetworkService();
+          if (epoch != _speechEpoch || _speechCancelled) return;
+          final prefixes = _speechBuffer.update(
+            '$_voicePreamblePrefix$content',
+            complete: complete,
+            boundary: !voiceConversationActive
+                ? TtsStreamBoundary.paragraph
+                : service?.enabled == true && _canUseRealtime(service)
+                ? TtsStreamBoundary.clause
+                : TtsStreamBoundary.sentence,
+          );
+          for (final prefix in prefixes) {
+            final spoken = TtsTextSelection.stripMarkdown(prefix).trim();
+            if (!spoken.startsWith(_speechSpokenText)) {
+              throw StateError('Already spoken Markdown was rewritten');
+            }
+            final next = spoken.substring(_speechSpokenText.length).trim();
+            _speechSpokenText = spoken;
+            if (next.isEmpty ||
+                RegExp(r'^[\s.!?;:。！？；：，、…“”‘’「」『』（）()]+$').hasMatch(next)) {
+              continue;
+            }
+            if (!_speechStarted) {
+              _speechStarted = true;
+              _speechInputOpen = true;
+              await _speakQueued(
+                next,
+                networkService: service?.enabled == true ? service : null,
+                waitForCompletion: false,
+                streaming: true,
+              );
+              if (epoch != _speechEpoch || _speechCancelled) return;
+            } else if (_realtimeActive) {
+              final session = _sessionId;
+              unawaited(
+                _realtimeReady!
+                    .then<void>((connection) {
+                      if (epoch == _speechEpoch && !_speechCancelled) {
+                        connection.append(' $next');
+                      }
+                    })
+                    .catchError(
+                      (Object error) => _failRealtime(session, error),
+                    ),
+              );
+              _lastReplayContent = _speechSpokenText;
+              _chunks[0] = TtsTextChunk(
+                index: 0,
+                text: _speechSpokenText,
+                startOffset: 0,
+              );
+              _timeline = TtsPlaybackTimeline(_chunks);
+              _updatePlaybackState();
+            } else {
+              final offset = _chunks.last.endOffset;
+              final waiting = _currentChunkIndex >= _chunks.length;
+              for (final chunk in TtsTextChunker.split(
+                next,
+                maxChunkLength: _usingNetwork
+                    ? networkTtsMaxCharsPerRequest(_lastReplayNetworkService!)
+                    : _systemChunkMaxLength,
+              )) {
+                _chunks.add(
+                  TtsTextChunk(
+                    index: _chunks.length,
+                    text: chunk.text,
+                    startOffset: offset + chunk.startOffset,
+                  ),
+                );
+              }
+              _lastReplayContent = _speechSpokenText;
+              _timeline = TtsPlaybackTimeline(_chunks);
+              _updatePlaybackState();
+              _wakeSpeechQueue();
+              if (_usingNetwork) {
+                _prefetchNetworkChunks(
+                  _lastReplayNetworkService!,
+                  _sessionId,
+                  _currentChunkIndex,
+                );
+              } else if (waiting && !_isPaused) {
+                unawaited(_speakCurrentSystemChunk(_sessionId));
+              }
+            }
+          }
+          if (complete && epoch == _speechEpoch && _speechInputOpen) {
+            _speechInputOpen = false;
+            _wakeSpeechQueue();
+            if (_realtimeActive) {
+              final session = _sessionId;
+              unawaited(
+                _realtimeReady!
+                    .then<void>(
+                      (connection) => _finishRealtime(session, connection),
+                    )
+                    .catchError(
+                      (Object error) => _failRealtime(session, error),
+                    ),
+              );
+            }
+            if (!_speechStarted) _cancelSpeechInput();
+            if (_speechStarted &&
+                !_usingNetwork &&
+                _currentChunkIndex >= _chunks.length) {
+              _finishPlayback(status: TtsPlaybackStatus.ended);
+            }
+          }
+        })
+        .catchError((Object error) async {
+          if (epoch != _speechEpoch) return;
+          final session = ++_sessionId;
+          _cancelSpeechInput();
+          await _stopPlaybackEngines();
+          if (session != _sessionId) return;
+          _error = error.toString();
+          _finishPlayback(status: TtsPlaybackStatus.error, error: _error);
+        });
+  }
+
+  /// Cancelling input also ignores later updates for this reply. Completed
+  /// narration can continue playing when the model releases its resources.
+  Future<void> stopStreamingSpeech({bool onlyIfInputOpen = false}) async {
+    if (_speechMessageId == null || _speechCancelled) return;
+    if (onlyIfInputOpen && !_speechInputOpen) return;
+    if (_speechStarted && _isSpeaking) {
+      await stop();
+    } else {
+      _cancelSpeechInput();
+    }
+  }
+
+  void _cancelSpeechInput() {
+    if (voiceConversationActive && _speechMessageId != null) {
+      _interruptedVoiceMessages.add(_speechMessageId!);
+    }
+    _voiceReplyAwaitingMessage = false;
+    _speechCancelled = true;
+    _speechInputOpen = false;
+    _speechEpoch++;
+    _wakeSpeechQueue();
+  }
+
+  void _wakeSpeechQueue() {
+    final ready = _speechReady;
+    _speechReady = null;
+    if (ready != null && !ready.isCompleted) ready.complete();
   }
 
   Future<void> speakWithNetworkService(
     TtsServiceOptions service,
     String text, {
     bool flush = true,
+    bool plainText = false,
   }) async {
-    await _speakQueued(text, networkService: service, flush: flush);
+    await _speakQueued(
+      text,
+      networkService: service,
+      flush: flush,
+      plainText: plainText,
+    );
   }
 
   Future<void> _speakQueued(
@@ -479,28 +787,41 @@ class TtsProvider extends ChangeNotifier {
     bool flush = true,
     bool reuseResolvedNetworkAudio = false,
     bool waitForCompletion = true,
+    bool streaming = false,
+    bool plainText = false,
   }) async {
-    final content = _stripMarkdown(text).trim();
+    final content = (plainText ? text : TtsTextSelection.stripMarkdown(text))
+        .trim();
     if (content.isEmpty) return;
+    if (!streaming) _cancelSpeechInput();
+    final speechEpoch = _speechEpoch;
+    final session = ++_sessionId;
+    if (_speakingCompleter?.isCompleted == false) {
+      _speakingCompleter!.complete();
+    }
     if (flush) await _stopPlaybackEngines();
+    if (session != _sessionId ||
+        (streaming && (speechEpoch != _speechEpoch || _speechCancelled))) {
+      return;
+    }
     _lastReplayContent = content;
     _lastReplayNetworkService = networkService;
 
-    final session = ++_sessionId;
     _previewPlaying = false;
     _usingNetwork = networkService != null;
     _networkCache.clear();
     if (!reuseResolvedNetworkAudio) _resolvedNetworkChunks.clear();
+    final chunks = reuseResolvedNetworkAudio
+        ? List<TtsTextChunk>.of(_chunks)
+        : TtsTextChunker.split(
+            content,
+            maxChunkLength: _usingNetwork
+                ? networkTtsMaxCharsPerRequest(networkService!)
+                : _systemChunkMaxLength,
+          );
     _chunks
       ..clear()
-      ..addAll(
-        TtsTextChunker.split(
-          content,
-          maxChunkLength: _usingNetwork
-              ? networkTtsMaxCharsPerRequest(networkService!)
-              : _systemChunkMaxLength,
-        ),
-      );
+      ..addAll(chunks);
     if (_chunks.isEmpty) return;
 
     _timeline = TtsPlaybackTimeline(_chunks);
@@ -530,7 +851,32 @@ class TtsProvider extends ChangeNotifier {
     } else {
       await _background.setAudioOwner('speechBuffering', true);
     }
-    if (_usingNetwork) {
+    if (session != _sessionId) {
+      _releaseSpeechWork();
+      return;
+    }
+    if (_usingNetwork &&
+        !reuseResolvedNetworkAudio &&
+        _canUseRealtime(networkService)) {
+      _realtimeActive = true;
+      _chunks
+        ..clear()
+        ..add(TtsTextChunk(index: 0, text: content, startOffset: 0));
+      _timeline = TtsPlaybackTimeline(_chunks);
+      _updatePlaybackState();
+      _realtimeReady = _beginRealtime(
+        session,
+        networkService as QwenTtsOptions,
+        content,
+      );
+      unawaited(
+        _realtimeReady!
+            .then<void>((connection) async {
+              if (!streaming) await _finishRealtime(session, connection);
+            })
+            .catchError((Object error) => _failRealtime(session, error)),
+      );
+    } else if (_usingNetwork) {
       unawaited(_runNetworkQueue(session, networkService!));
     } else if (!_isPaused) {
       final playback = _ensureBound().then(
@@ -551,6 +897,114 @@ class TtsProvider extends ChangeNotifier {
     if (waitForCompletion) return playbackFuture;
   }
 
+  bool _canUseRealtime(TtsServiceOptions? service) =>
+      _pcmPlayer.supported &&
+      service is QwenTtsOptions &&
+      service.useRealtime &&
+      (service.model.startsWith('qwen3-tts-flash') ||
+          service.model.contains('-realtime'));
+
+  Future<QwenRealtimeTtsSession> _beginRealtime(
+    int session,
+    QwenTtsOptions options,
+    String content,
+  ) async {
+    final connection = await _realtimeConnector(options);
+    if (session != _sessionId) {
+      await connection.cancel();
+      throw StateError('Realtime speech was cancelled');
+    }
+    _realtimeSession = connection;
+    _realtimeBytes = BytesBuilder(copy: false);
+    await _pcmPlayer.start(
+      session,
+      sampleRate: QwenRealtimeTtsSession.sampleRate,
+      speed: _playbackState.speed,
+    );
+    if (session != _sessionId) return connection;
+    if (_isPaused || !_backgroundSpeechAllowed) await _pcmPlayer.pause();
+    _realtimeAudio = _consumeRealtimeAudio(session, connection);
+    unawaited(
+      _realtimeAudio!.catchError(
+        (Object error) => _failRealtime(session, error),
+      ),
+    );
+    _pcmPositionTimer?.cancel();
+    _pcmPositionTimer = Timer.periodic(const Duration(milliseconds: 200), (
+      _,
+    ) async {
+      if (session != _sessionId || !_realtimeActive) return;
+      try {
+        final position = await _pcmPlayer.position();
+        if (session != _sessionId || !_realtimeActive) return;
+        _playbackState = _playbackState.copyWith(position: position);
+        notifyListeners();
+      } catch (error) {
+        await _failRealtime(session, error);
+      }
+    });
+    connection.append(content);
+    return connection;
+  }
+
+  Future<void> _consumeRealtimeAudio(
+    int session,
+    QwenRealtimeTtsSession connection,
+  ) async {
+    var audible = false;
+    await for (final bytes in connection.audio) {
+      if (session != _sessionId) return;
+      _realtimeBytes.add(bytes);
+      if (!audible) {
+        audible = true;
+        if (!_isPaused) await _claimSpeechAudio();
+      }
+      if (session != _sessionId) return;
+      await _pcmPlayer.write(session, bytes);
+      if (session != _sessionId) return;
+      _updatePlaybackState(
+        status: _isPaused
+            ? TtsPlaybackStatus.paused
+            : TtsPlaybackStatus.playing,
+      );
+    }
+  }
+
+  Future<void> _finishRealtime(
+    int session,
+    QwenRealtimeTtsSession connection,
+  ) async {
+    if (session != _sessionId) return;
+    await connection.finish();
+    await _realtimeAudio;
+    if (session != _sessionId) return;
+    final pcm = _realtimeBytes.takeBytes();
+    if (pcm.isEmpty) throw StateError('Qwen realtime returned no audio');
+    _resolvedNetworkChunks[0] = NetworkTtsResult(
+      bytes: pcm16MonoToWav(pcm, sampleRate: QwenRealtimeTtsSession.sampleRate),
+      mime: 'audio/wav',
+      sampleRate: QwenRealtimeTtsSession.sampleRate,
+    );
+    await _pcmPlayer.finish(session);
+    if (session != _sessionId) return;
+    await _pcmPlayer.stop();
+    if (session != _sessionId) return;
+    _pcmPositionTimer?.cancel();
+    _realtimeSession = null;
+    _realtimeReady = null;
+    _realtimeActive = false;
+    _finishPlayback(status: TtsPlaybackStatus.ended);
+  }
+
+  Future<void> _failRealtime(int session, Object error) async {
+    if (session != _sessionId) return;
+    final failed = ++_sessionId;
+    await _stopPlaybackEngines();
+    if (failed != _sessionId) return;
+    _error = error.toString();
+    _finishPlayback(status: TtsPlaybackStatus.error, error: _error);
+  }
+
   Future<void> pause() async {
     if (_previewPlaying) {
       _previewPlaying = false;
@@ -562,10 +1016,13 @@ class TtsProvider extends ChangeNotifier {
       return;
     }
     if (!_initialized || !_isSpeaking || _isPaused) return;
+    final session = _sessionId;
     // Mark immediately so a pending network result cannot start during pause.
     _isPaused = true;
     try {
-      if (_usingNetwork) {
+      if (_realtimeActive) {
+        await _pcmPlayer.pause();
+      } else if (_usingNetwork) {
         await _player.pause();
       } else {
         await _ensureBound();
@@ -576,14 +1033,26 @@ class TtsProvider extends ChangeNotifier {
     } finally {
       // Audio services can disappear during a call/route change. Even when
       // the player rejects pause, it must not retain the silent-audio lease.
-      _isPaused = true;
-      _updatePlaybackState(status: TtsPlaybackStatus.paused);
+      if (session == _sessionId && _isSpeaking) {
+        _isPaused = true;
+        _updatePlaybackState(status: TtsPlaybackStatus.paused);
+      }
     }
   }
 
   Future<void> resume() async {
     if (!_initialized || !_isPaused) return;
     if (!_backgroundSpeechAllowed) return;
+    if (_realtimeActive) {
+      final session = _sessionId;
+      await _claimSpeechAudio();
+      if (session != _sessionId || !_realtimeActive) return;
+      await _pcmPlayer.resume();
+      if (session != _sessionId) return;
+      _isPaused = false;
+      _updatePlaybackState(status: TtsPlaybackStatus.playing);
+      return;
+    }
     if (_usingNetwork) {
       final session = _sessionId;
       final hasSource = _networkChunkCompleter != null;
@@ -605,6 +1074,14 @@ class TtsProvider extends ChangeNotifier {
       return;
     }
     _isPaused = false;
+    if (_currentChunkIndex >= _chunks.length) {
+      if (_speechInputOpen) {
+        _updatePlaybackState(status: TtsPlaybackStatus.buffering);
+      } else {
+        _finishPlayback(status: TtsPlaybackStatus.ended);
+      }
+      return;
+    }
     await _restartSystemAt(
       _sessionId,
       _currentChunkIndex,
@@ -634,6 +1111,7 @@ class TtsProvider extends ChangeNotifier {
       content,
       networkService: networkService,
       flush: true,
+      plainText: true,
       reuseResolvedNetworkAudio:
           _cacheNetworkAudioForReplay &&
           networkService != null &&
@@ -652,8 +1130,10 @@ class TtsProvider extends ChangeNotifier {
   }
 
   Future<void> stop() async {
-    _sessionId++;
+    _cancelSpeechInput();
+    final session = ++_sessionId;
     await _stopPlaybackEngines();
+    if (session != _sessionId) return;
     _stopInternal(updateState: true);
   }
 
@@ -662,6 +1142,7 @@ class TtsProvider extends ChangeNotifier {
   Future<void> seekForward() => seekRelative(_seekStep);
 
   Future<void> seekRelative(Duration delta) async {
+    if (!canSeek) return;
     if (_chunks.isEmpty || !_playbackState.isActive) return;
     final target = _timeline.seekTarget(
       currentPosition: _playbackState.position,
@@ -671,6 +1152,7 @@ class TtsProvider extends ChangeNotifier {
   }
 
   Future<void> seekTo(Duration position) async {
+    if (!canSeek) return;
     if (_chunks.isEmpty || !_playbackState.isActive) return;
     final target = _timeline.seekTarget(
       currentPosition: Duration.zero,
@@ -686,7 +1168,9 @@ class TtsProvider extends ChangeNotifier {
   Future<void> setPlaybackSpeed(double speed) async {
     final normalized = TtsPlaybackSpeed.normalize(speed);
     _playbackState = _playbackState.copyWith(speed: normalized);
-    if (_usingNetwork) {
+    if (_realtimeActive) {
+      await _pcmPlayer.setSpeed(normalized);
+    } else if (_usingNetwork) {
       try {
         await _player.setPlaybackRate(normalized);
       } catch (_) {}
@@ -709,7 +1193,7 @@ class TtsProvider extends ChangeNotifier {
     TtsServiceOptions service,
     String text,
   ) async {
-    final content = _stripMarkdown(text).trim();
+    final content = TtsTextSelection.stripMarkdown(text).trim();
     if (content.isEmpty) return null;
     try {
       final res = await NetworkTtsService.synthesize(
@@ -730,7 +1214,19 @@ class TtsProvider extends ChangeNotifier {
 
   Future<void> _runNetworkQueue(int session, TtsServiceOptions service) async {
     try {
-      while (session == _sessionId && _currentChunkIndex < _chunks.length) {
+      while (session == _sessionId) {
+        if (_currentChunkIndex >= _chunks.length) {
+          if (!_speechInputOpen) break;
+          final ready = _speechReady ??= Completer<void>();
+          _releaseSpeechAudio();
+          _updatePlaybackState(
+            status: _isPaused
+                ? TtsPlaybackStatus.paused
+                : TtsPlaybackStatus.buffering,
+          );
+          await ready.future;
+          continue;
+        }
         if (_isPaused) {
           await Future<void>.delayed(const Duration(milliseconds: 80));
           continue;
@@ -771,13 +1267,29 @@ class TtsProvider extends ChangeNotifier {
         }
       }
       if (session == _sessionId) {
-        _finishPlayback(status: TtsPlaybackStatus.ended);
+        await _finishNetworkPlayback(session, TtsPlaybackStatus.ended);
       }
     } catch (e) {
       if (session != _sessionId) return;
       _error = e.toString();
-      _finishPlayback(status: TtsPlaybackStatus.error, error: _error);
+      await _finishNetworkPlayback(
+        session,
+        TtsPlaybackStatus.error,
+        error: _error,
+      );
     }
+  }
+
+  Future<void> _finishNetworkPlayback(
+    int session,
+    TtsPlaybackStatus status, {
+    String? error,
+  }) async {
+    if (session != _sessionId) return;
+    try {
+      await _player.release();
+    } catch (_) {}
+    if (session == _sessionId) _finishPlayback(status: status, error: error);
   }
 
   void _prefetchNetworkChunks(
@@ -818,8 +1330,6 @@ class TtsProvider extends ChangeNotifier {
     required int session,
     Duration seekOffset = Duration.zero,
   }) async {
-    await _player.stop();
-    await Future<void>.delayed(const Duration(milliseconds: 20));
     final ext = _extForMime(result.mime);
     final dir = await getTemporaryDirectory();
     final path = p.join(
@@ -835,6 +1345,21 @@ class TtsProvider extends ChangeNotifier {
       _updatePlaybackState(status: TtsPlaybackStatus.paused);
       return false;
     }
+    await _player.setSource(DeviceFileSource(path));
+    try {
+      await _player.setPlaybackRate(_playbackState.speed);
+    } catch (_) {}
+    if (seekOffset > Duration.zero) {
+      try {
+        await _player.seek(seekOffset);
+      } catch (_) {}
+    }
+    if (session != _sessionId) return false;
+    if (_isPaused || !_backgroundSpeechAllowed) {
+      _isPaused = true;
+      _updatePlaybackState(status: TtsPlaybackStatus.paused);
+      return false;
+    }
     await _claimSpeechAudio();
     if (session != _sessionId) return false;
     if (_isPaused || !_backgroundSpeechAllowed) {
@@ -844,15 +1369,7 @@ class TtsProvider extends ChangeNotifier {
     }
     final chunkCompleter = Completer<void>();
     _networkChunkCompleter = chunkCompleter;
-    await _player.play(DeviceFileSource(path));
-    try {
-      await _player.setPlaybackRate(_playbackState.speed);
-    } catch (_) {}
-    if (seekOffset > Duration.zero) {
-      try {
-        await _player.seek(seekOffset);
-      } catch (_) {}
-    }
+    await _player.resume();
     await chunkCompleter.future;
     return true;
   }
@@ -860,7 +1377,16 @@ class TtsProvider extends ChangeNotifier {
   Future<void> _speakCurrentSystemChunk(int session) async {
     if (session != _sessionId) return;
     if (_currentChunkIndex >= _chunks.length) {
-      _finishPlayback(status: TtsPlaybackStatus.ended);
+      if (_speechInputOpen) {
+        _releaseSpeechAudio();
+        _updatePlaybackState(
+          status: _isPaused
+              ? TtsPlaybackStatus.paused
+              : TtsPlaybackStatus.buffering,
+        );
+      } else {
+        _finishPlayback(status: TtsPlaybackStatus.ended);
+      }
       return;
     }
     final chunk = _chunks[_currentChunkIndex];
@@ -963,8 +1489,8 @@ class TtsProvider extends ChangeNotifier {
   }
 
   void _advanceSystemChunkOrFinish() {
-    if (_usingNetwork || _chunks.isEmpty) return;
-    if (_currentChunkIndex < _chunks.length - 1) {
+    if (_usingNetwork || _currentChunkIndex >= _chunks.length) return;
+    if (_currentChunkIndex < _chunks.length - 1 || _speechInputOpen) {
       _currentChunkIndex += 1;
       unawaited(_speakCurrentSystemChunk(_sessionId));
       return;
@@ -976,6 +1502,7 @@ class TtsProvider extends ChangeNotifier {
     _currentChunkIndex = target.chunkIndex;
     _currentChunkPosition = target.offsetInChunk;
     _updatePositionFromCurrentChunk();
+    _wakeSpeechQueue();
     if (_usingNetwork) {
       _pendingNetworkSeekOffset = target.offsetInChunk;
       _networkSeekInterruptedChunk = _networkChunkCompleter != null;
@@ -1057,6 +1584,7 @@ class TtsProvider extends ChangeNotifier {
   }
 
   void _finishPlayback({required TtsPlaybackStatus status, String? error}) {
+    _cancelSpeechInput();
     _releaseSpeechWork();
     _isSpeaking = false;
     _isPaused = false;
@@ -1080,14 +1608,34 @@ class TtsProvider extends ChangeNotifier {
   }
 
   Future<void> _stopPlaybackEngines() async {
+    final connection = _realtimeSession;
+    _realtimeSession = null;
+    _realtimeReady = null;
+    final realtime = _realtimeActive;
+    _realtimeActive = false;
+    _realtimeBytes.clear();
+    _pcmPositionTimer?.cancel();
+    if (realtime) {
+      try {
+        await _pcmPlayer.stop();
+      } catch (_) {}
+    }
+    if (connection != null) {
+      // Muting and the next microphone turn must not wait for a socket close.
+      unawaited(connection.cancel().catchError((Object _) {}));
+    }
     _completeNetworkChunk();
     try {
-      await _player.stop();
+      await _player.release();
     } catch (_) {}
     await _stopSystemTtsIgnoringCallbacks();
   }
 
-  void _stopInternal({bool updateState = false}) {
+  void _stopInternal({
+    bool updateState = false,
+    bool cancelSpeechInput = true,
+  }) {
+    if (cancelSpeechInput) _cancelSpeechInput();
     _previewPlaying = false;
     _releaseSpeechWork();
     _chunks.clear();
@@ -1136,20 +1684,6 @@ class TtsProvider extends ChangeNotifier {
     final country = l.countryCode;
     if (country != null && country.isNotEmpty) return '$lang-$country';
     return lang;
-  }
-
-  static String _stripMarkdown(String input) {
-    var s = markdownRemoveCode(input);
-    s = s.replaceAllMapped(
-      RegExp(r'\[([^\]]+)\]\([^\)]+\)'),
-      (m) => m.group(1) ?? '',
-    );
-    s = s.replaceAll(RegExp(r'!\[[^\]]*\]\([^\)]*\)'), ' ');
-    s = s.replaceAll(RegExp(r'^[#>\-\*\+]+\s*', multiLine: true), '');
-    s = s.replaceAll(RegExp(r'[*_~]{1,3}'), '');
-    s = s.replaceAll('|', ' ');
-    s = s.replaceAll(RegExp(r'\s+'), ' ');
-    return s;
   }
 
   Future<void> _playAudioBytes(Uint8List bytes, {String? mime}) async {
@@ -1285,6 +1819,9 @@ class TtsProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _pcmPlayer.onCallInterrupted = null;
+    _pcmPlayer.onInterrupted = null;
+    _cancelSpeechInput();
     _sessionId++;
     _playerCompleteSub?.cancel();
     _playerPositionSub?.cancel();
@@ -1296,6 +1833,16 @@ class TtsProvider extends ChangeNotifier {
   }
 
   Future<void> _disposePlaybackResources() async {
+    _pcmPositionTimer?.cancel();
+    try {
+      await _realtimeSession?.cancel();
+    } catch (_) {}
+    if (_pcmPlayer.supported) {
+      try {
+        await _pcmPlayer.stop();
+        await _pcmPlayer.setVoiceConversation(false);
+      } catch (_) {}
+    }
     try {
       await _tts.stop();
     } catch (_) {}

@@ -18,10 +18,11 @@ abstract interface class AsrAudioCapture {
 }
 
 final class RecordAsrAudioCapture implements AsrAudioCapture {
-  RecordAsrAudioCapture({AudioRecorder? recorder})
+  RecordAsrAudioCapture({AudioRecorder? recorder, this.voiceProcessing = false})
     : _recorder = recorder ?? AudioRecorder();
 
   final AudioRecorder _recorder;
+  final bool voiceProcessing;
   bool _started = false;
   bool _disposed = false;
 
@@ -38,22 +39,37 @@ final class RecordAsrAudioCapture implements AsrAudioCapture {
     if (sampleRate <= 0) {
       throw ArgumentError.value(sampleRate, 'sampleRate', 'Must be positive');
     }
-    final stream = await _recorder.startStream(
-      RecordConfig(
-        encoder: AudioEncoder.pcm16bits,
-        sampleRate: sampleRate,
-        numChannels: 1,
-        // Keep the signal raw. Voice processing (especially AGC) flattens the
-        // level meter on desktop and can distort the PCM expected by offline
-        // acoustic models.
-        autoGain: false,
-        echoCancel: false,
-        noiseSuppress: false,
-        streamBufferSize: 4096,
-      ),
-    );
+    // The recorder serializes platform calls; cancellation must queue even
+    // while startStream is still waiting for the native microphone.
     _started = true;
-    return stream;
+    try {
+      return await _recorder.startStream(
+        RecordConfig(
+          encoder: AudioEncoder.pcm16bits,
+          sampleRate: sampleRate,
+          numChannels: 1,
+          // Keep the signal raw. Voice processing (especially AGC) flattens the
+          // level meter on desktop and can distort the PCM expected by offline
+          // acoustic models.
+          autoGain: false,
+          echoCancel: voiceProcessing,
+          noiseSuppress: voiceProcessing,
+          audioInterruption: voiceProcessing
+              ? AudioInterruptionMode.none
+              : AudioInterruptionMode.pause,
+          androidConfig: voiceProcessing
+              ? const AndroidRecordConfig(
+                  manageBluetooth: false,
+                  audioSource: AndroidAudioSource.voiceCommunication,
+                )
+              : const AndroidRecordConfig(),
+          streamBufferSize: 4096,
+        ),
+      );
+    } catch (_) {
+      _started = false;
+      rethrow;
+    }
   }
 
   @override
@@ -73,9 +89,15 @@ final class RecordAsrAudioCapture implements AsrAudioCapture {
   @override
   Future<void> dispose() async {
     if (_disposed) return;
-    if (_started) await cancel();
     _disposed = true;
-    await _recorder.dispose();
+    try {
+      if (_started) {
+        _started = false;
+        await _recorder.cancel();
+      }
+    } finally {
+      await _recorder.dispose();
+    }
   }
 
   void _ensureNotDisposed() {

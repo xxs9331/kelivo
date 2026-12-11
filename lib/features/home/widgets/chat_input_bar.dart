@@ -1,4 +1,16 @@
+import '../../../core/models/compression_config.dart';
+import '../../../core/services/chat/chat_service.dart';
+import '../../chat/controllers/quote_editing_controller.dart';
+import '../../intelligent_ui/models/ui_context_attachment.dart';
+import '../../intelligent_ui/host/ui_composer_context_chip.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
+import '../../../theme/app_semantic_colors.dart';
+import 'package:Kelivo/features/chat/widgets/tool_permission_widgets.dart';
+import '../services/composer_clipboard.dart';
+import 'package:Kelivo/shared/text_input/message_editing_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, kIsWeb, listEquals;
 import 'package:flutter/rendering.dart';
 import '../../../core/services/incoming_share_service.dart';
 import 'composer_attachment_card.dart';
@@ -21,12 +33,21 @@ import '../../../shared/responsive/breakpoints.dart';
 import 'dart:async';
 import 'dart:io';
 import '../../../core/models/chat_input_data.dart';
+import '../../../core/models/quote_ref.dart';
 import '../../../core/models/model_spec.dart';
 import '../../../core/models/reasoning_request.dart';
 import '../../../core/services/api/reasoning/reasoning_level_options.dart';
 import '../../chat/widgets/reasoning_level_sheet.dart';
 import '../../../utils/clipboard_images.dart';
 import '../../../core/providers/asr_provider.dart';
+import '../../../core/providers/tts_provider.dart';
+import '../controllers/voice_conversation_controller.dart';
+import '../services/voice_call_runtime.dart';
+import 'voice_conversation_view.dart';
+import 'omni_call_view.dart';
+import '../services/omni_chat_call.dart';
+import '../controllers/omni_call_controller.dart';
+import '../../../core/services/voice/omni_call_profile.dart';
 import '../../../core/providers/settings_provider.dart';
 import '../../../core/providers/assistant_provider.dart';
 import '../../../core/services/search/search_service.dart';
@@ -41,11 +62,13 @@ import '../../../shared/widgets/interactive_drawer.dart';
 import '../../../shared/widgets/ios_tactile.dart';
 import '../../../shared/widgets/snackbar.dart';
 import '../../../utils/app_directories.dart';
+import '../../../utils/platform_utils.dart';
 import 'package:super_clipboard/super_clipboard.dart';
 import 'package:re_editor/re_editor.dart' show CodeEditorTapRegion;
 import '../../../desktop/desktop_context_menu.dart';
 import '../../../shared/widgets/context_usage_ring.dart';
 import '../../../shared/widgets/long_message_editor.dart';
+import '../../../shared/widgets/app_text_selection_toolbar.dart';
 import '../services/context_usage_service.dart';
 import 'package:Kelivo/theme/app_font_weights.dart';
 import '../../../core/models/composer_draft.dart';
@@ -57,36 +80,49 @@ class ChatInputBarController {
     this._origin,
     this._owner,
     this._edit,
-    this._inputEpoch,
-  );
+    this._inputEpoch, {
+    this.persistent = true,
+  });
   ChatInputBarController? _origin;
   String? _owner;
   String? _edit;
   int? _inputEpoch;
   ChatInputBarController get _root => _origin ?? this;
-  bool get isValid =>
-      _origin == null ||
-      _root.draftStore == null ||
-      _root.draftStore!.isInputCurrent(
-        _owner!,
-        _inputEpoch!,
-        editMessageId: _edit,
-      );
+  bool persistent = false;
+  int _localInputEpoch = 0;
+  bool get isValid {
+    if (_origin == null) return true;
+    if (!persistent) {
+      return _root._localInputEpoch == _inputEpoch &&
+          _root.draftOwnerId == _owner;
+    }
+    return _root.draftStore?.isInputCurrent(
+          _owner!,
+          _inputEpoch!,
+          editMessageId: _edit,
+        ) ??
+        false;
+  }
+
   bool get _currentTarget =>
-      (_origin == null && !_root.restoringDraft) ||
-      (!_root.restoringDraft &&
-          _root.isAttached &&
-          _root.draftOwnerId == _owner &&
-          _root.draftStore?.peek(_owner ?? '')?.editMessageId == _edit &&
-          (_root.draftStore == null ||
-              _root.draftStore!.isInputCurrent(
-                _owner!,
-                _inputEpoch!,
-                editMessageId: _edit,
-              )));
+      isValid &&
+      _root.isAttached &&
+      !_root.restoringDraft &&
+      (_origin == null ||
+          (_root.draftOwnerId == _owner &&
+              (!persistent ||
+                  _root.draftStore?.peek(_owner!)?.editMessageId == _edit)));
   ChatInputBarController capture() {
     final owner = _root.draftOwnerId;
-    if (owner == null) return this;
+    if (owner == null || _root.draftStore?.peek(owner) == null) {
+      return ChatInputBarController._captured(
+        _root,
+        owner,
+        null,
+        _root._localInputEpoch,
+        persistent: false,
+      );
+    }
     final edit = _root.draftStore?.peek(owner)?.editMessageId;
     return ChatInputBarController._captured(
       _root,
@@ -98,16 +134,33 @@ class ChatInputBarController {
 
   void _mutate(ComposerDraftInput Function(ComposerDraftInput) change) {
     final owner = _owner ?? draftOwnerId;
-    if (owner != null) {
-      final edit = _origin == null
-          ? _root.draftStore?.peek(owner)?.editMessageId
-          : _edit;
-      _root.draftStore?.mutateCaptured(
-        owner,
-        _inputEpoch ?? _root.draftStore!.inputEpoch(owner, editMessageId: edit),
-        edit,
-        change,
+    if (!isValid) return;
+    if (owner == null ||
+        (_origin != null && !persistent) ||
+        _root.draftStore?.peek(owner) == null) {
+      final root = _root;
+      final next = change(
+        root.snapshotDraft(
+          root._state?._controller.text ?? root._pendingDraft?.text ?? '',
+        ),
       );
+      root.restoreDraft(next, resetHistory: false);
+      root.onDraftChanged?.call();
+      return;
+    }
+    final edit = _origin == null
+        ? _root.draftStore?.peek(owner)?.editMessageId
+        : _edit;
+    _root.draftStore?.mutateCaptured(
+      owner,
+      _inputEpoch ?? _root.draftStore!.inputEpoch(owner, editMessageId: edit),
+      edit,
+      change,
+    );
+    if (_root._state == null &&
+        _root.draftOwnerId == owner &&
+        _root.draftStore?.peek(owner)?.editMessageId == edit) {
+      _root._pendingDraft = _root.draftStore?.peek(owner)?.active;
     }
   }
 
@@ -129,6 +182,7 @@ class ChatInputBarController {
       ComposerDraftInput(text: text);
   ComposerDraftInput? _pendingDraft;
   void restoreDraft(ComposerDraftInput input, {bool resetHistory = true}) {
+    if (resetHistory) _localInputEpoch++;
     if (_state == null) {
       _pendingDraft = input;
     } else {
@@ -167,6 +221,12 @@ class ChatInputBarController {
       _state?._hasDraftMedia ??
       ((_pendingDraft?.images.isNotEmpty ?? false) ||
           (_pendingDraft?.documents.isNotEmpty ?? false));
+  void finishInputSession() {
+    final state = _root._state;
+    state?._nativeOwner?.detachView();
+    state?._abandonVoiceSession();
+  }
+
   bool get hasUnreadyImages =>
       _state?._hasUnreadyImages ??
       (_pendingDraft?.images.any((image) => image.processing || image.failed) ??
@@ -287,6 +347,7 @@ class ChatInputBarController {
   }
 
   void insertText(String text) {
+    text = text.replaceAll(quotePlaceholder, '');
     if (_currentTarget) {
       _root._state?._insertPastedText(text);
     } else {
@@ -313,10 +374,72 @@ class ChatInputBarController {
       ],
       documents: draft.documents,
       allowImagesApiRouting: draft.allowImagesApiRouting,
+      uiContext: draft.uiContext,
+      quotes: draft.quotes,
     );
   }
 
+  bool get hasUiContext =>
+      (_state?._uiContext ?? _pendingDraft?.uiContext) != null;
+
+  bool get isComposing =>
+      !(_root._state?._controller.value.composing.isCollapsed ?? true);
+
+  bool get _canStageDraft {
+    final state = _root._state;
+    return _currentTarget &&
+        state != null &&
+        !state._composerLocked &&
+        !state._isSubmitting &&
+        !state._ownsVoiceSession &&
+        !state._finishingVoice &&
+        (state._nativeOwner?.pending ?? 0) == 0 &&
+        !(state._controller is MessageEditingController &&
+            (state._controller as MessageEditingController).isInputPaused);
+  }
+
+  /// Flush accepted native work before a preview. A captured controller can
+  /// only stage into the still-visible owner/edit/input epoch.
+  Future<ComposerDraftInput?> prepareExternalDraft() async {
+    if (!_canStageDraft) return null;
+    final state = _root._state!;
+    final value = await state._controller.flushMessageInput();
+    if (!_canStageDraft ||
+        !identical(state, _root._state) ||
+        !value.composing.isCollapsed) {
+      return null;
+    }
+    return state._snapshotDraft(value.text);
+  }
+
+  bool applyExternalDraft(
+    ComposerDraftInput expected,
+    ComposerDraftInput next,
+  ) {
+    if (!_canStageDraft) return false;
+    final state = _root._state!;
+    if (!state._controller.value.composing.isCollapsed ||
+        !state._snapshotDraft(state._controller.text).sameValue(expected)) {
+      return false;
+    }
+    state.setState(() {
+      state._uiContext = next.uiContext;
+      state._controller.value = TextEditingValue(
+        text: next.text,
+        selection: TextSelection.collapsed(offset: next.text.length),
+      );
+    });
+    _root.onDraftChanged?.call();
+    // A draft can be prepared from an expanded UI route. Keep that route's
+    // keyboard focus until it closes; a covered composer must not steal Esc.
+    if (ModalRoute.of(state.context)?.isCurrent != false) {
+      state.widget.focusNode?.requestFocus();
+    }
+    return true;
+  }
+
   void clearDraft() {
+    _localInputEpoch++;
     final owner = draftOwnerId;
     if (owner != null) {
       draftStore?.invalidateInputOperations(
@@ -325,6 +448,161 @@ class ChatInputBarController {
       );
     }
     _state?._clearDraft();
+  }
+}
+
+/// Keeps accepted clipboard/content work alive without retaining a renderer's
+/// context. View-only commands are detached when their composer goes away;
+/// the untouched document is then saved by its owner instead of sent elsewhere.
+class _NativeComposerOwner extends ChangeNotifier {
+  _NativeComposerOwner(this.document, this.media, this.conversationId);
+  final MessageEditingController document;
+  final ChatInputBarController media;
+  final String? conversationId;
+  late ImageCompressConfig config;
+  bool longPasteAsFile = false;
+  int longPasteThreshold = 0;
+  int pending = 0;
+  ValueChanged<TextEditingValue>? submit;
+  VoidCallback? escape;
+
+  void detachView() {
+    submit = null;
+    escape = null;
+  }
+
+  Future<void> command(String command, TextEditingValue snapshot) async {
+    switch (command) {
+      case 'submit':
+        if (pending == 0) submit?.call(snapshot);
+      case 'escape':
+        if (snapshot.composing.isCollapsed) escape?.call();
+      case 'paste':
+        final target = media.capture();
+        final compression = config;
+        final asFile = longPasteAsFile;
+        final threshold = longPasteThreshold;
+        pending++;
+        notifyListeners();
+        try {
+          final data = await ComposerClipboard.read();
+          if (!target.isValid) return;
+          if (data.bytes != null) {
+            await _registerImage(
+              target,
+              compression,
+              data.format!,
+              data.bytes!,
+            );
+          } else if (data.paths.isNotEmpty) {
+            target.enqueueImages(
+              data.paths,
+              compression,
+              deleteSourcesAfterProcessing: true,
+            );
+          } else if (data.text case final text? when text.isNotEmpty) {
+            await _registerText(target, text, asFile, threshold);
+          }
+        } on PlatformException catch (error) {
+          debugPrint('Clipboard paste failed: $error');
+        } on FileSystemException catch (error) {
+          debugPrint('Clipboard attachment failed: $error');
+        } finally {
+          pending--;
+          notifyListeners();
+        }
+    }
+  }
+
+  Future<void> insertContent(KeyboardInsertedContent content) async {
+    final format = switch (content.mimeType.toLowerCase()) {
+      'image/png' => 'png',
+      'image/jpeg' || 'image/jpg' => 'jpg',
+      'image/gif' => 'gif',
+      'image/webp' => 'webp',
+      _ => null,
+    };
+    final bytes = content.data;
+    if (format == null || bytes == null || bytes.isEmpty) return;
+    final target = media.capture();
+    final compression = config;
+    pending++;
+    notifyListeners();
+    try {
+      await _registerImage(target, compression, format, bytes);
+    } on FileSystemException catch (error) {
+      debugPrint('Keyboard attachment failed: $error');
+    } finally {
+      pending--;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _registerImage(
+    ChatInputBarController target,
+    ImageCompressConfig compression,
+    String format,
+    Uint8List bytes,
+  ) async {
+    final file = await ComposerClipboard.reserve(
+      await target.uploadDirectory(),
+      'paste',
+      format == 'jpeg' ? 'jpg' : format,
+    );
+    var registered = false;
+    try {
+      await file.writeAsBytes(bytes, flush: true);
+      if (!target.isValid) return;
+      target.enqueueImages(
+        [file.path],
+        compression,
+        deleteSourcesAfterProcessing: true,
+      );
+      registered = true;
+    } finally {
+      if (!registered) await ComposerClipboard.discard(file);
+    }
+  }
+
+  Future<void> _registerText(
+    ChatInputBarController target,
+    String text,
+    bool asFile,
+    int threshold,
+  ) async {
+    if (asFile && text.characters.take(threshold + 1).length > threshold) {
+      File? file;
+      var registered = false;
+      try {
+        file = await ComposerClipboard.reserve(
+          await target.uploadDirectory(),
+          'pasted',
+          'txt',
+        );
+        await file.writeAsString(text, flush: true);
+        if (!target.isValid) return;
+        target.addFiles([
+          DocumentAttachment(
+            path: file.path,
+            fileName: p.basename(file.path),
+            mime: 'text/plain',
+          ),
+        ]);
+        registered = true;
+        return;
+      } on FileSystemException {
+        // Preserve text if creating a text attachment fails.
+      } finally {
+        if (!registered && file != null) await ComposerClipboard.discard(file);
+      }
+    }
+    if (!target.isValid) return;
+    final range = document.selection.isValid
+        ? document.selection
+        : TextSelection.collapsed(offset: document.text.length);
+    document.value = document.value
+        .replaced(range, text)
+        .copyWith(composing: TextRange.empty);
   }
 }
 
@@ -373,16 +651,20 @@ class ChatInputBar extends StatefulWidget {
     this.onOpenSearch,
     this.onMore,
     this.onConfigureReasoning,
+    this.reasoningButtonKey,
     this.onOpenContextUsage,
-    this.moreOpen = false,
     this.focusNode,
     this.modelIcon,
     this.controller,
     this.mediaController,
     this.asrProvider,
+    this.ttsProvider,
     this.loading = false,
     this.hasQueuedInput = false,
     this.queuedPreviewText,
+    this.queuedStatusLabel,
+    this.queuedSubtitle,
+    this.queuedPaused = false,
     this.onCancelQueuedInput,
     this.onExpandedChanged,
     this.reasoningActive = false,
@@ -396,10 +678,12 @@ class ChatInputBar extends StatefulWidget {
     this.onPickCamera,
     this.onPickPhotos,
     this.onUploadFiles,
+    this.onOpenBrowser,
     this.onToggleLearningMode,
     this.onOpenWorldBook,
     this.onClearContext,
     this.onCompressContext,
+    this.onContextOperations,
     this.onLongPressLearning,
     this.learningModeActive = false,
     this.worldBookActive = false,
@@ -411,6 +695,7 @@ class ChatInputBar extends StatefulWidget {
     this.ocrActive = false,
     this.onToggleOcr,
     this.conversationId,
+    this.ensureConversation,
     this.sendButtonTooltip,
     this.backgroundImageActive = false,
     this.inputBackgroundOpacityLight =
@@ -431,18 +716,22 @@ class ChatInputBar extends StatefulWidget {
   final VoidCallback? onOpenSkills;
   final bool skillsActive;
   final VoidCallback? onOpenSearch;
-  final VoidCallback? onMore;
+  final ValueChanged<List<DesktopContextMenuItem>>? onMore;
   final VoidCallback? onConfigureReasoning;
+  final GlobalKey? reasoningButtonKey;
   final VoidCallback? onOpenContextUsage;
-  final bool moreOpen;
   final FocusNode? focusNode;
   final Widget? modelIcon;
   final TextEditingController? controller;
   final ChatInputBarController? mediaController;
   final AsrProvider? asrProvider;
+  final TtsProvider? ttsProvider;
   final bool loading;
   final bool hasQueuedInput;
   final String? queuedPreviewText;
+  final String? queuedStatusLabel;
+  final String? queuedSubtitle;
+  final bool queuedPaused;
   final VoidCallback? onCancelQueuedInput;
 
   /// Reports when the composer starts filling the chat area and when it has
@@ -459,10 +748,12 @@ class ChatInputBar extends StatefulWidget {
   final VoidCallback? onPickCamera;
   final VoidCallback? onPickPhotos;
   final VoidCallback? onUploadFiles;
+  final VoidCallback? onOpenBrowser;
   final VoidCallback? onToggleLearningMode;
   final VoidCallback? onOpenWorldBook;
   final VoidCallback? onClearContext;
   final VoidCallback? onCompressContext;
+  final VoidCallback? onContextOperations;
   final VoidCallback? onLongPressLearning;
   final bool learningModeActive;
   final bool worldBookActive;
@@ -474,6 +765,7 @@ class ChatInputBar extends StatefulWidget {
   final bool ocrActive;
   final VoidCallback? onToggleOcr;
   final String? conversationId;
+  final Future<String?> Function()? ensureConversation;
 
   /// The model this conversation sends with, already resolved through
   /// conversation override -> assistant -> global default.
@@ -513,6 +805,22 @@ class _ChatInputBarState extends State<ChatInputBar>
   final GlobalKey _composerKey = GlobalKey();
   final GlobalKey _textAreaKey = GlobalKey();
   var _longEditorKey = GlobalKey<LongMessageEditorState>();
+
+  void _resetInputHistory() {
+    final controller = _controller;
+    if (controller is MessageEditingController && controller.history != null) {
+      controller.resetHistory();
+    } else {
+      // The stock backend owns history in its widget tree. Replace that tree
+      // together with its render bindings, as before the Android transport.
+      _longEditorKey = GlobalKey<LongMessageEditorState>();
+    }
+  }
+
+  final _ownedNativeMedia = ChatInputBarController();
+  _NativeComposerOwner? _nativeOwner;
+  ChatInputBarController get _nativeMedia =>
+      widget.mediaController ?? _ownedNativeMedia;
   late final AnimationController _expandController = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 320),
@@ -536,6 +844,11 @@ class _ChatInputBarState extends State<ChatInputBar>
   bool _voiceTranscribes = true;
   bool _voiceCanSaveAudio = false;
   bool _savingVoiceAudio = false;
+  VoiceConversationController? _voiceConversation;
+  OmniCallController? _omniCall;
+  DialogRoute<void>? _omniRoute;
+  bool _openingCall = false;
+  String? _reportedConversationError;
   // Bumped when a recording starts or is cancelled, so a finish that resolves
   // late can tell its recording is gone and must not touch the draft.
   int _voiceSessionSerial = 0;
@@ -566,9 +879,12 @@ class _ChatInputBarState extends State<ChatInputBar>
   final GlobalKey _contextMgmtAnchorKey = GlobalKey(
     debugLabel: 'context-mgmt-anchor',
   );
+  bool _contextManagementMenuOpen = false;
+  bool _savingAutoCompression = false;
   static const double _imageRemoveButtonSize = 18;
   // Suppress context menu briefly after app resume to avoid flickering
   bool _suppressContextMenu = false;
+  UiContextAttachment? _uiContext;
   bool _isSubmitting = false;
   int _submitSerial = 0;
   String? _imageModeModelKey;
@@ -652,19 +968,89 @@ class _ChatInputBarState extends State<ChatInputBar>
       _processingImageIds.isNotEmpty ||
       _failedImageIds.isNotEmpty ||
       _pendingImagePasteIds.isNotEmpty ||
-      _pendingTextPasteIds.isNotEmpty;
+      _pendingTextPasteIds.isNotEmpty ||
+      (_nativeOwner?.pending ?? 0) != 0;
+
+  void _onNativeOwnerChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _configureNativeOwner(BuildContext context) {
+    final controller = _controller;
+    if (controller is! MessageEditingController ||
+        !controller.nativeInputEnabled) {
+      return;
+    }
+    if (controller.isInputPaused) return;
+    final settings = context.read<SettingsProvider>();
+    var owner = _nativeOwner;
+    if (owner == null ||
+        owner.conversationId != widget.conversationId ||
+        !identical(owner.document, controller)) {
+      owner?.detachView();
+      owner?.removeListener(_onNativeOwnerChanged);
+      owner = _NativeComposerOwner(
+        controller,
+        _nativeMedia,
+        widget.conversationId,
+      );
+      _nativeOwner = owner;
+      owner.addListener(_onNativeOwnerChanged);
+    }
+    owner.config = settings.resolveImageCompressConfig();
+    owner.longPasteAsFile = settings.longPasteAsFile;
+    owner.longPasteThreshold = settings.longPasteAsFileThreshold;
+    owner.submit = (snapshot) {
+      unawaited(_handleSend(orderedValue: snapshot));
+    };
+    owner.escape = () {
+      if (mounted && _isExpanded && _controller.value.composing.isCollapsed) {
+        _setExpanded(false);
+      }
+    };
+    final wide = MediaQuery.sizeOf(context).width >= AppBreakpoints.tablet;
+    controller.configureOwner(
+      onCommand: owner.command,
+      onContent: owner.insertContent,
+      enter: wide
+          ? (settings.desktopSendShortcut == DesktopSendShortcut.ctrlEnter
+                ? 'controlSend'
+                : 'send')
+          : 'newline',
+      commands: const ['undo', 'redo', 'paste', 'escape', 'submit'],
+    );
+  }
 
   // Instance method for onChanged to avoid recreating the callback on every build
   void _onTextChanged(String _) => setState(() {});
 
+  AppLocalizations? _usageLocalizations;
   String? _usageDraftConversationId;
   String? _usageDraftText;
+  List<QuoteRef> _observedQuotes = const [];
+
+  void _onQuoteEdits() {
+    if (_controller is! QuoteEditingController) return;
+    final next = (_controller as QuoteEditingController).quotes;
+    if (listEquals(next, _observedQuotes)) return;
+    _observedQuotes = next;
+    if (mounted) setState(() {});
+  }
 
   void _syncUsageDraft() {
-    if (!mounted) return;
+    final l10n = _usageLocalizations;
+    // A pending draft can restore from _bind during initState, before the
+    // inherited locale is available. didChangeDependencies publishes it next.
+    if (!mounted || l10n == null) return;
     final id = widget.conversationId;
     if (id == null || id.isEmpty) return;
-    final text = _controller.text;
+    final text = _controller is QuoteEditingController
+        ? formatQuotedMessage(
+            _controller.text,
+            (_controller as QuoteEditingController).quotes,
+            quoteMarker: l10n.selectionQuoteMarker,
+          )
+        : _controller.text;
     if (_usageDraftConversationId == id && _usageDraftText == text) return;
     _usageDraftConversationId = id;
     _usageDraftText = text;
@@ -743,7 +1129,7 @@ class _ChatInputBarState extends State<ChatInputBar>
     }
     final savedPath = saved?.path;
 
-    if (task.target != null && !task.target!._currentTarget) {
+    if (task.target?._root.draftStore != null && !task.target!._currentTarget) {
       task.target!.replaceProcessedImage(task.sourcePath, savedPath);
       if (mounted) _pumpImageProcessingQueue();
       return;
@@ -830,6 +1216,7 @@ class _ChatInputBarState extends State<ChatInputBar>
   void _restoreInput(ChatInputData input) {
     setState(() {
       _draftReplacementRevision++;
+      _uiContext = input.uiContext;
       _abandonVoiceSession();
       _pendingImagePasteIds.clear();
       _pendingTextPasteIds.clear();
@@ -863,11 +1250,18 @@ class _ChatInputBarState extends State<ChatInputBar>
       ],
       documents: List<DocumentAttachment>.of(_docs),
       allowImagesApiRouting: _allowImagesApiRouting,
+      uiContext: _uiContext,
+      quotes: _controller is QuoteEditingController
+          ? (_controller as QuoteEditingController).quotes
+          : const [],
     );
   }
 
   ComposerDraftInput _snapshotDraft(String text) => ComposerDraftInput(
     text: text,
+    quotes: _controller is QuoteEditingController
+        ? (_controller as QuoteEditingController).quotes
+        : const [],
     selectionBase: _controller.selection.baseOffset,
     selectionExtent: _controller.selection.extentOffset,
     images: [
@@ -880,10 +1274,27 @@ class _ChatInputBarState extends State<ChatInputBar>
     ],
     documents: List.of(_docs),
     allowImagesApiRouting: _allowImagesApiRouting,
+    uiContext: _uiContext,
   );
 
   void _restoreDraft(ComposerDraftInput input, {bool resetHistory = true}) {
-    if (resetHistory) _longEditorKey = GlobalKey<LongMessageEditorState>();
+    if (_controller case final QuoteEditingController quotes) {
+      quotes.restore(
+        TextEditingValue(
+          text: input.text,
+          selection: TextSelection(
+            baseOffset: input.selectionBase < 0
+                ? input.text.length
+                : input.selectionBase.clamp(0, input.text.length),
+            extentOffset: input.selectionExtent < 0
+                ? input.text.length
+                : input.selectionExtent.clamp(0, input.text.length),
+          ),
+        ),
+        input.quotes,
+      );
+    }
+    if (resetHistory) _resetInputHistory();
     final config = context
         .read<SettingsProvider>()
         .resolveImageCompressConfig();
@@ -900,6 +1311,7 @@ class _ChatInputBarState extends State<ChatInputBar>
       );
     setState(() {
       _draftReplacementRevision++;
+      _uiContext = input.uiContext;
       if (resetHistory) {
         _abandonVoiceSession();
         _pendingImagePasteIds.clear();
@@ -948,6 +1360,7 @@ class _ChatInputBarState extends State<ChatInputBar>
     setState(() {
       _draftReplacementRevision++;
       _abandonVoiceSession();
+      _uiContext = null;
       _controller.clear();
       _pendingImagePasteIds.clear();
       _pendingTextPasteIds.clear();
@@ -971,12 +1384,22 @@ class _ChatInputBarState extends State<ChatInputBar>
   @override
   void initState() {
     super.initState();
-    _controller = widget.controller ?? TextEditingController();
+    _controller = widget.controller ?? QuoteEditingController();
     _controller.addListener(_syncUsageDraft);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncUsageDraft());
+    _controller.addListener(_onQuoteEdits);
     widget.mediaController?._bind(this);
+    if (widget.mediaController == null) _ownedNativeMedia._bind(this);
     widget.asrProvider?.addListener(_handleAsrChanged);
     WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final l10n = AppLocalizations.of(context)!;
+    if (identical(_usageLocalizations, l10n)) return;
+    _usageLocalizations = l10n;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncUsageDraft());
   }
 
   @override
@@ -985,8 +1408,11 @@ class _ChatInputBarState extends State<ChatInputBar>
     // When app resumes from background, suppress context menu briefly to avoid flickering
     if (state == AppLifecycleState.resumed) {
       _suppressContextMenu = true;
-      // Also unfocus to reset any stuck toolbar state
-      widget.focusNode?.unfocus();
+      // Only iOS needs this toolbar reset. Desktop must retain the focus
+      // restored by Flutter after switching windows (for example, Alt+Tab).
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        widget.focusNode?.unfocus();
+      }
       // Re-enable context menu after a short delay
       Future.delayed(const Duration(milliseconds: 300), () {
         if (mounted) {
@@ -997,8 +1423,14 @@ class _ChatInputBarState extends State<ChatInputBar>
         state == AppLifecycleState.paused) {
       // When going to background, hide any open toolbar
       _suppressContextMenu = true;
-      widget.focusNode?.unfocus();
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        widget.focusNode?.unfocus();
+      }
       if (_ownsVoiceSession) _abandonVoiceSession();
+      if (_voiceConversation?.active == true &&
+          (kIsWeb || defaultTargetPlatform != TargetPlatform.android)) {
+        unawaited(_voiceConversation!.stop());
+      }
     }
   }
 
@@ -1007,9 +1439,16 @@ class _ChatInputBarState extends State<ChatInputBar>
     // Multi-selection temporarily removes the widget. Retain its complete
     // draft before clearing processing/failure state for disposed image tasks.
     widget.mediaController?._unbind(this);
+    if (widget.mediaController == null) _ownedNativeMedia._unbind(this);
+    _nativeOwner?.detachView();
+    _nativeOwner?.removeListener(_onNativeOwnerChanged);
     _controller.removeListener(_syncUsageDraft);
+    _controller.removeListener(_onQuoteEdits);
     WidgetsBinding.instance.removeObserver(this);
     _stopVoiceLevelSampling();
+    _voiceConversation?.removeListener(_onVoiceConversationChanged);
+    _voiceConversation?.dispose();
+    _endOmniCall();
     final asr = widget.asrProvider;
     asr?.removeListener(_handleAsrChanged);
     if (_ownsVoiceSession && asr != null) unawaited(asr.cancel());
@@ -1043,6 +1482,10 @@ class _ChatInputBarState extends State<ChatInputBar>
     final previousConversationId = oldWidget.conversationId;
     final nextConversationId = widget.conversationId;
     if (previousConversationId != nextConversationId) {
+      _nativeOwner?.detachView();
+      if (widget.mediaController == null) _ownedNativeMedia._localInputEpoch++;
+    }
+    if (previousConversationId != nextConversationId) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _syncUsageDraft());
     }
     if (previousConversationId != null &&
@@ -1054,6 +1497,16 @@ class _ChatInputBarState extends State<ChatInputBar>
       _isSubmitting = false;
       _draftReplacementRevision++;
       _abandonVoiceSession();
+    }
+    if (oldWidget.loading != widget.loading ||
+        oldWidget.hasQueuedInput != widget.hasQueuedInput) {
+      _voiceConversation?.replyStateChanged();
+    }
+    if (!identical(oldWidget.asrProvider, widget.asrProvider) ||
+        !identical(oldWidget.ttsProvider, widget.ttsProvider)) {
+      _voiceConversation?.removeListener(_onVoiceConversationChanged);
+      _voiceConversation?.dispose();
+      _voiceConversation = null;
     }
     if (!identical(oldWidget.asrProvider, widget.asrProvider)) {
       _stopVoiceLevelSampling();
@@ -1223,7 +1676,224 @@ class _ChatInputBarState extends State<ChatInputBar>
     );
   }
 
+  void _endOmniCall() {
+    final call = _omniCall;
+    final route = _omniRoute;
+    if (call == null || route == null) return;
+    unawaited(call.stop());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (route.isActive) route.navigator?.removeRoute(route);
+    });
+  }
+
+  Future<void> _openVoiceCall({required bool ordinaryAvailable}) async {
+    if (!Platform.isAndroid) {
+      await _toggleVoiceConversation();
+      return;
+    }
+    if (_openingCall ||
+        _omniCall != null ||
+        _composerLocked ||
+        widget.loading ||
+        _ownsVoiceSession ||
+        _isSubmitting) {
+      return;
+    }
+    final originalId = widget.conversationId;
+    _openingCall = true;
+    try {
+      final settings = context.read<SettingsProvider>();
+      await settings.loaded;
+      if (!mounted || widget.conversationId != originalId) return;
+      if (!(settings.realtimeVoice ?? !ordinaryAvailable)) {
+        await _toggleVoiceConversation();
+        return;
+      }
+      final config = await context
+          .read<SettingsProvider>()
+          .resolveOmniCallProfile(chatProviderKey: widget.chatModelProviderKey);
+      if (!mounted || widget.conversationId != originalId) return;
+      var profile = config.profile;
+      if (profile?.valid != true) {
+        profile = await showDialog<OmniCallProfile>(
+          context: context,
+          builder: (_) => OmniProfileDialog(
+            profile: config.profile,
+            sourceId: config.sourceId,
+            sources: config.sources,
+            hasOverride: config.hasOverride,
+          ),
+        );
+      }
+      if (!mounted ||
+          profile == null ||
+          widget.conversationId != originalId ||
+          _composerLocked ||
+          widget.loading ||
+          _ownsVoiceSession ||
+          _isSubmitting) {
+        return;
+      }
+      if (_controller.text.trim().isNotEmpty ||
+          _images.isNotEmpty ||
+          _docs.isNotEmpty ||
+          _uiContext != null) {
+        showAppSnackBar(
+          context,
+          message: AppLocalizations.of(context)!.voiceConversationRequiresEmpty,
+        );
+        return;
+      }
+      await widget.ttsProvider?.stop();
+      if (!mounted ||
+          widget.conversationId != originalId ||
+          widget.loading ||
+          _ownsVoiceSession ||
+          _isSubmitting ||
+          _composerLocked) {
+        return;
+      }
+      final id = originalId ?? await widget.ensureConversation?.call();
+      if (!mounted ||
+          id == null ||
+          (widget.conversationId != null && widget.conversationId != id)) {
+        return;
+      }
+      widget.focusNode?.unfocus();
+      final call = createOmniChatCall(
+        context,
+        conversationId: id,
+        profile: profile,
+      );
+      final modelLabel = profile.isTokenPlan
+          ? 'Token Plan · ${profile.modelId}'
+          : profile.modelId;
+      final route = DialogRoute<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => OmniCallView(
+          call: call,
+          conversationId: id,
+          modelLabel: modelLabel,
+        ),
+      );
+      _omniRoute = route;
+      setState(() => _omniCall = call);
+      try {
+        final shown = Navigator.of(context, rootNavigator: true).push(route);
+        unawaited(call.start());
+        await shown;
+      } finally {
+        await call.stop();
+        call.dispose();
+        _omniRoute = null;
+        _omniCall = null;
+        if (mounted) setState(() {});
+      }
+    } catch (error) {
+      if (mounted) _reportVoiceFailure(error);
+    } finally {
+      _openingCall = false;
+    }
+  }
+
+  Future<void> _toggleVoiceConversation() async {
+    if (_voiceConversation?.active == true) {
+      await _voiceConversation!.stop();
+      return;
+    }
+    if (_composerLocked ||
+        widget.loading ||
+        _ownsVoiceSession ||
+        _isSubmitting) {
+      return;
+    }
+    if (_controller.text.trim().isNotEmpty ||
+        _images.isNotEmpty ||
+        _docs.isNotEmpty) {
+      showAppSnackBar(
+        context,
+        message: AppLocalizations.of(context)!.voiceConversationRequiresEmpty,
+      );
+      return;
+    }
+    final asr = widget.asrProvider;
+    final tts = widget.ttsProvider;
+    if (asr == null || tts == null) return;
+    _reportedConversationError = null;
+    _voiceConversation ??= VoiceConversationController(
+      asr: asr,
+      tts: tts,
+      runtime: context.read<VoiceCallRuntime?>(),
+      conversationId: () => widget.conversationId,
+      backendFailure: AppLocalizations.of(
+        context,
+      )!.voiceConversationBackendFailed,
+      deliveryFailure: AppLocalizations.of(
+        context,
+      )!.voiceConversationDeliveryFailed,
+      autoSubmitPause: () => Duration(
+        milliseconds: context.read<SettingsProvider>().voiceAutoSubmitPauseMs,
+      ),
+      selectedRecognizer: () =>
+          context.read<SettingsProvider>().selectedAsrService,
+      generating: () => widget.loading || widget.hasQueuedInput,
+      interruptGeneration: () => widget.onStop?.call(),
+      submit: (text) async {
+        if (!mounted) return ChatInputSubmissionResult.rejected;
+        _controller.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        );
+        return _handleSend();
+      },
+    )..addListener(_onVoiceConversationChanged);
+    widget.focusNode?.unfocus();
+    try {
+      final conversation = _voiceConversation!;
+      final starting = conversation.start();
+      if (conversation.active) {
+        unawaited(
+          showDialog<void>(
+            context: context,
+            barrierDismissible: false,
+            builder: (_) => VoiceConversationView(
+              controller: conversation,
+              assistant: context.read<AssistantProvider?>()?.currentAssistant,
+            ),
+          ).whenComplete(() async {
+            if (conversation.active) await conversation.stop();
+          }),
+        );
+      }
+      await starting;
+    } catch (error) {
+      if (mounted) _reportVoiceFailure(error);
+    }
+  }
+
+  void _onVoiceConversationChanged() {
+    if (!mounted) return;
+    final conversation = _voiceConversation!;
+    if (conversation.phase == VoiceConversationPhase.listening &&
+        conversation.transcript.isNotEmpty) {
+      _controller.value = TextEditingValue(
+        text: conversation.transcript,
+        selection: TextSelection.collapsed(
+          offset: conversation.transcript.length,
+        ),
+      );
+    }
+    final error = conversation.error;
+    if (error != null && error != _reportedConversationError) {
+      _reportedConversationError = error;
+      _reportVoiceFailure(error);
+    }
+    setState(() {});
+  }
+
   Future<void> _startVoiceInput() async {
+    if (_voiceConversation?.active == true) return;
     final asr = widget.asrProvider;
     final settings = context.read<SettingsProvider>();
     final selected = settings.selectedAsrService;
@@ -1356,6 +2026,10 @@ class _ChatInputBarState extends State<ChatInputBar>
   /// restore, clear). The replacement owns the draft now, so nothing from the
   /// recording — text, audio, or a send — may reach it.
   void _abandonVoiceSession() {
+    _endOmniCall();
+    if (_voiceConversation?.active == true) {
+      unawaited(_voiceConversation!.stop());
+    }
     if (!_ownsVoiceSession) return;
     _voiceSessionSerial++;
     _stopVoiceLevelSampling();
@@ -1668,13 +2342,23 @@ class _ChatInputBarState extends State<ChatInputBar>
     );
   }
 
-  Future<void> _handleSend() async {
+  Future<ChatInputSubmissionResult> _handleSend({
+    TextEditingValue? orderedValue,
+  }) async {
+    final controller = _controller;
+    if (orderedValue == null && controller is MessageEditingController) {
+      if (controller.isInputPaused) return ChatInputSubmissionResult.rejected;
+      if (controller.hasNativeInput) {
+        await controller.performCommand('submit');
+        return ChatInputSubmissionResult.queued;
+      }
+    }
     if (_composerLocked ||
         _isSubmitting ||
         _hasUnreadyImages ||
         _ownsVoiceSession ||
         _finishingVoice) {
-      return;
+      return ChatInputSubmissionResult.rejected;
     }
     if (widget.mediaController?.draftStore != null &&
         _docs.any(
@@ -1687,17 +2371,33 @@ class _ChatInputBarState extends State<ChatInputBar>
         message: AppLocalizations.of(context)!.composerDraftMissingFile,
         type: NotificationType.warning,
       );
-      return;
+      return ChatInputSubmissionResult.rejected;
     }
-    final submittedValue = _controller.value;
+    final submittedValue = orderedValue ?? _controller.value;
+    if (_controller is QuoteEditingController &&
+        (_controller as QuoteEditingController).quotes.length >
+            maxMessageQuotes) {
+      showAppSnackBar(
+        context,
+        message: AppLocalizations.of(context)!.quoteLimit,
+      );
+      return ChatInputSubmissionResult.rejected;
+    }
     final submittedText = submittedValue.text;
+    final send = widget.onSend;
     final text = submittedText.trim();
-    if (text.isEmpty && _images.isEmpty && _docs.isEmpty) return;
+    if (text.isEmpty &&
+        _images.isEmpty &&
+        _docs.isEmpty &&
+        _uiContext == null) {
+      return ChatInputSubmissionResult.rejected;
+    }
     final submittedImages = List<_DraftImage>.of(_images);
     final submittedImageIds = submittedImages.map((image) => image.id).toSet();
     final submittedDocuments = List<DocumentAttachment>.of(_docs);
     final submittedDraft = _snapshotDraft(submittedText);
     final submittedDraftRevision = _draftReplacementRevision;
+    final phoneInput = _voiceConversation?.active == true;
     final submitSerial = ++_submitSerial;
     _isSubmitting = true;
     final beginSubmission = widget.mediaController?.onBeginSubmission;
@@ -1712,36 +2412,72 @@ class _ChatInputBarState extends State<ChatInputBar>
           null;
     } catch (_) {
       _isSubmitting = false;
-      return;
+      return ChatInputSubmissionResult.rejected;
     }
     // Attachments leave the composer with the text, not when the send future
     // completes: that future now resolves at send time, but the draft must not
     // depend on it at all. A rejected send puts everything back below.
     setState(() {
-      _longEditorKey = GlobalKey<LongMessageEditorState>();
+      _resetInputHistory();
+      _uiContext = null;
       _controller.clear();
       _images.removeWhere((image) => submittedImageIds.contains(image.id));
       for (final document in submittedDocuments) {
         _docs.remove(document);
       }
     });
+
+    Future<void> restoreRejected() async {
+      if (persistentSubmission) return;
+      if (controller is MessageEditingController && controller.isDraining) {
+        await controller.flushInput();
+      }
+      // The network reply is not input work. It may arrive during a close or
+      // draft switch; restore only after accepted input settles, to its owner.
+      if (!mounted ||
+          submitSerial != _submitSerial ||
+          _draftReplacementRevision != submittedDraftRevision ||
+          !identical(controller, _controller)) {
+        return;
+      }
+      setState(
+        () => _restoreSubmittedDraft(
+          submittedValue,
+          submittedImages,
+          submittedDocuments,
+          submittedDraft.uiContext,
+        ),
+      );
+    }
+
     try {
-      final draftSubmission = await pendingSubmission;
-      final result =
-          await widget.onSend?.call(
-            ChatInputData(
-              text: text,
-              imagePaths: submittedImages.map((image) => image.path).toList(),
-              documents: List<DocumentAttachment>.of(submittedDocuments),
-              allowImagesApiRouting: submittedDraft.allowImagesApiRouting,
-              draftSubmission: draftSubmission,
-            ),
-          ) ??
-          ChatInputSubmissionResult.rejected;
-      if (!mounted || submitSerial != _submitSerial) return;
+      final ChatInputSubmissionResult result;
+      try {
+        final draftSubmission = await pendingSubmission;
+        result =
+            await send?.call(
+              ChatInputData(
+                text: text,
+                imagePaths: submittedImages.map((image) => image.path).toList(),
+                documents: List<DocumentAttachment>.of(submittedDocuments),
+                allowImagesApiRouting: submittedDraft.allowImagesApiRouting,
+                draftSubmission: draftSubmission,
+                uiContext: submittedDraft.uiContext,
+                voiceConversation: phoneInput,
+                quotes: submittedDraft.quotes,
+              ),
+            ) ??
+            ChatInputSubmissionResult.rejected;
+      } catch (_) {
+        await restoreRejected();
+        // Persistent submissions report storage errors next to the editor.
+        if (!persistentSubmission) rethrow;
+        return ChatInputSubmissionResult.rejected;
+      }
+      if (!mounted || submitSerial != _submitSerial) return result;
       if (result == ChatInputSubmissionResult.sent ||
           result == ChatInputSubmissionResult.queued) {
-        if (_draftReplacementRevision != submittedDraftRevision) return;
+        if (_draftReplacementRevision != submittedDraftRevision) return result;
         widget.mediaController?.sharedDraftAction.value = null;
         _discardImageState(submittedImageIds);
         setState(() {});
@@ -1759,31 +2495,10 @@ class _ChatInputBarState extends State<ChatInputBar>
             widget.focusNode?.requestFocus();
           }
         } catch (_) {}
-      } else if (!persistentSubmission &&
-          _draftReplacementRevision == submittedDraftRevision) {
-        setState(
-          () => _restoreSubmittedDraft(
-            submittedValue,
-            submittedImages,
-            submittedDocuments,
-          ),
-        );
+      } else {
+        await restoreRejected();
       }
-    } catch (_) {
-      if (!persistentSubmission &&
-          mounted &&
-          submitSerial == _submitSerial &&
-          _draftReplacementRevision == submittedDraftRevision) {
-        setState(
-          () => _restoreSubmittedDraft(
-            submittedValue,
-            submittedImages,
-            submittedDocuments,
-          ),
-        );
-      }
-      // Persistent submissions report storage errors next to the editor.
-      if (!persistentSubmission) rethrow;
+      return result;
     } finally {
       if (submitSerial == _submitSerial) {
         _isSubmitting = false;
@@ -1797,7 +2512,9 @@ class _ChatInputBarState extends State<ChatInputBar>
     TextEditingValue submittedValue,
     List<_DraftImage> submittedImages,
     List<DocumentAttachment> submittedDocuments,
+    UiContextAttachment? submittedUiContext,
   ) {
+    _uiContext = submittedUiContext;
     _restoreSubmittedText(submittedValue);
     final existingImageIds = _images.map((image) => image.id).toSet();
     _images.insertAll(
@@ -1829,11 +2546,19 @@ class _ChatInputBarState extends State<ChatInputBar>
             end: currentValue.composing.end + offset,
           )
         : currentValue.composing;
-    _controller.value = currentValue.copyWith(
-      text: submittedValue.text + currentValue.text,
-      selection: selection,
-      composing: composing,
-    );
+    _controller.value =
+        currentValue is QuoteEditingValue && submittedValue is QuoteEditingValue
+        ? QuoteEditingValue(
+            text: submittedValue.text + currentValue.text,
+            quotes: [...submittedValue.quotes, ...currentValue.quotes],
+            selection: selection,
+            composing: composing,
+          )
+        : currentValue.copyWith(
+            text: submittedValue.text + currentValue.text,
+            selection: selection,
+            composing: composing,
+          );
   }
 
   void _insertNewlineAtCursor() {
@@ -1892,12 +2617,13 @@ class _ChatInputBarState extends State<ChatInputBar>
     TextSelectionToolbarAnchors anchors,
     List<ContextMenuButtonItem> defaultItems,
     VoidCallback hideToolbar,
+    VoidCallback onNativeDismiss,
   ) {
     // Suppress context menu during app lifecycle transitions to avoid flickering
     if (_suppressContextMenu) {
       return const SizedBox.shrink();
     }
-    if (Platform.isIOS) {
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
       final items = <ContextMenuButtonItem>[];
       try {
         final appL10n = AppLocalizations.of(context)!;
@@ -1988,9 +2714,11 @@ class _ChatInputBarState extends State<ChatInputBar>
           );
         }
       } catch (_) {}
-      return AdaptiveTextSelectionToolbar.buttonItems(
+      return AppTextSelectionToolbar(
         anchors: anchors,
         buttonItems: items,
+        selectionContext: context,
+        onDismiss: onNativeDismiss,
       );
     }
 
@@ -2005,9 +2733,11 @@ class _ChatInputBarState extends State<ChatInputBar>
           );
         })
         .toList(growable: false);
-    return AdaptiveTextSelectionToolbar.buttonItems(
+    return AppTextSelectionToolbar(
       anchors: anchors,
       buttonItems: items,
+      selectionContext: context,
+      onDismiss: onNativeDismiss,
     );
   }
 
@@ -2035,9 +2765,10 @@ class _ChatInputBarState extends State<ChatInputBar>
       return KeyEventResult.handled;
     }
 
-    // Enter handling on tablet/desktop: configurable shortcut
-    if (isEnter && isTabletOrDesktop) {
+    // Desktop send shortcuts must survive resizing below the tablet breakpoint.
+    if (isEnter && (PlatformUtils.isDesktopTarget || isTabletOrDesktop)) {
       if (!isDown) return KeyEventResult.handled; // ignore key up
+      if (_composerLocked || _ownsVoiceSession) return KeyEventResult.handled;
       // Respect IME composition (e.g., Chinese Pinyin). If composing, let IME handle Enter.
       final composing = _controller.value.composing;
       final composingActive = composing.isValid && !composing.isCollapsed;
@@ -2194,6 +2925,11 @@ class _ChatInputBarState extends State<ChatInputBar>
 
   void _handleInsertedContent(KeyboardInsertedContent content) {
     if (widget.mediaController?.restoringDraft ?? false) return;
+    final document = _controller;
+    if (document is MessageEditingController && document.nativeInputEnabled) {
+      if (!document.isInputPaused) unawaited(document.insertContent(content));
+      return;
+    }
     final format = switch (content.mimeType.toLowerCase()) {
       'image/png' => 'png',
       'image/jpeg' || 'image/jpg' => 'jpeg',
@@ -2249,6 +2985,12 @@ class _ChatInputBarState extends State<ChatInputBar>
 
   Future<void> _handlePasteFromClipboard() async {
     if (widget.mediaController?.restoringDraft ?? false) return;
+    final document = _controller;
+    if (document is MessageEditingController && document.nativeInputEnabled) {
+      if (document.isInputPaused) return;
+      await document.performCommand('paste');
+      return;
+    }
     final target = widget.mediaController?.capture();
     final compressConfig = context
         .read<SettingsProvider>()
@@ -2516,6 +3258,7 @@ class _ChatInputBarState extends State<ChatInputBar>
 
   void _insertPastedText(String text) {
     if (!mounted) return;
+    text = text.replaceAll(quotePlaceholder, '');
     final value = _controller.value;
     final selection = value.selection;
     if (!selection.isValid) {
@@ -2623,6 +3366,7 @@ class _ChatInputBarState extends State<ChatInputBar>
     return LayoutBuilder(
       builder: (context, constraints) {
         final List<_OverflowAction> actions = [];
+        int? reasoningActionIndex;
 
         // Model select (always present; can be hidden if overflow)
         actions.add(
@@ -2768,12 +3512,14 @@ class _ChatInputBarState extends State<ChatInputBar>
                   customBudget: widget.reasoningCustomBudget,
                 )
               : null;
+          reasoningActionIndex = actions.length;
           actions.add(
             _OverflowAction(
               width: compactLabel == null
                   ? normalButtonW
                   : _reasoningButtonWidth(compactLabel),
               builder: () => _CompactIconButton(
+                key: widget.reasoningButtonKey,
                 tooltip: l10n.chatInputBarReasoningStrengthTooltip,
                 icon: Lucide.Brain,
                 active: widget.reasoningActive,
@@ -2797,11 +3543,14 @@ class _ChatInputBarState extends State<ChatInputBar>
           actions.add(
             _OverflowAction(
               width: normalButtonW,
-              builder: () => _CompactIconButton(
-                tooltip: l10n.workspaceEntryTooltip,
-                icon: Lucide.FolderCode,
-                active: widget.workspaceActive,
-                onTap: lockTap(widget.onOpenWorkspace),
+              builder: () => ToolPermissionDot(
+                conversationId: widget.conversationId,
+                child: _CompactIconButton(
+                  tooltip: l10n.workspaceEntryTooltip,
+                  icon: Lucide.FolderCode,
+                  active: widget.workspaceActive,
+                  onTap: lockTap(widget.onOpenWorkspace),
+                ),
               ),
               menu: DesktopContextMenuItem(
                 icon: Lucide.FolderCode,
@@ -2831,17 +3580,22 @@ class _ChatInputBarState extends State<ChatInputBar>
           );
         }
 
-        // Tools button (local tools and MCP servers)
+        // Tools menu also includes independent browser navigation on desktop.
         if (widget.showToolsButton) {
           actions.add(
             _OverflowAction(
               width: normalButtonW,
-              builder: () => _CompactIconButton(
-                tooltip: l10n.chatInputBarToolsTooltip,
-                icon: Lucide.ToolCase,
-                active: widget.toolsActive,
-                onTap: lockTap(widget.onOpenTools),
-                onLongPress: lockTap(widget.onLongPressTools),
+              builder: () => ToolPermissionDot(
+                conversationId: widget.showWorkspaceButton
+                    ? null
+                    : widget.conversationId,
+                child: _CompactIconButton(
+                  tooltip: l10n.chatInputBarToolsTooltip,
+                  icon: Lucide.ToolCase,
+                  active: widget.toolsActive,
+                  onTap: lockTap(widget.onOpenTools),
+                  onLongPress: lockTap(widget.onLongPressTools),
+                ),
               ),
               menu: DesktopContextMenuItem(
                 icon: Lucide.ToolCase,
@@ -2925,6 +3679,24 @@ class _ChatInputBarState extends State<ChatInputBar>
           );
         }
 
+        if (widget.onOpenBrowser != null) {
+          actions.add(
+            _OverflowAction(
+              width: normalButtonW,
+              builder: () => _CompactIconButton(
+                tooltip: l10n.browserOpen,
+                icon: Lucide.AppWindow,
+                onTap: lockTap(widget.onOpenBrowser),
+              ),
+              menu: DesktopContextMenuItem(
+                icon: Lucide.AppWindow,
+                label: l10n.browserOpen,
+                onTap: lockTap(widget.onOpenBrowser),
+              ),
+            ),
+          );
+        }
+
         if (widget.onToggleLearningMode != null) {
           actions.add(
             _OverflowAction(
@@ -2965,24 +3737,83 @@ class _ChatInputBarState extends State<ChatInputBar>
         }
 
         if (widget.onClearContext != null) {
-          void showContextMenu() {
-            showDesktopAnchoredMenu(
-              context,
-              anchorKey: _contextMgmtAnchorKey,
-              items: [
-                if (widget.onCompressContext != null)
+          Future<void> showContextMenu() async {
+            if (_contextManagementMenuOpen) return;
+            _contextManagementMenuOpen = true;
+            try {
+              final conversationId = widget.conversationId;
+              final chat = context.read<ChatService?>();
+              final config = conversationId == null || chat == null
+                  ? null
+                  : await chat.compressionConfig(
+                      conversationId,
+                      context.read<SettingsProvider>().compressionDefaults,
+                    );
+              if (!context.mounted || widget.conversationId != conversationId) {
+                return;
+              }
+              await showDesktopAnchoredMenu(
+                context,
+                anchorKey: _contextMgmtAnchorKey,
+                items: [
+                  if (conversationId != null && chat != null && config != null)
+                    DesktopContextMenuItem(
+                      icon: Lucide.Sparkles,
+                      label: l10n.compressionAutoTitle,
+                      checked: config.mode == AutoCompressionMode.auto,
+                      onTap: _savingAutoCompression
+                          ? null
+                          : () async {
+                              if (_savingAutoCompression) return;
+                              _savingAutoCompression = true;
+                              try {
+                                await chat.setAutoCompressionEnabled(
+                                  conversationId,
+                                  config.mode != AutoCompressionMode.auto,
+                                );
+                              } catch (error) {
+                                if (context.mounted) {
+                                  showAppSnackBar(
+                                    context,
+                                    message: error.toString(),
+                                    type: NotificationType.error,
+                                  );
+                                }
+                              } finally {
+                                _savingAutoCompression = false;
+                              }
+                            },
+                    ),
+                  if (widget.onContextOperations != null)
+                    DesktopContextMenuItem(
+                      icon: Lucide.History,
+                      label: l10n.contextOperationsTitle,
+                      onTap: widget.onContextOperations,
+                    ),
+                  if (widget.onCompressContext != null)
+                    DesktopContextMenuItem(
+                      icon: Lucide.package2,
+                      label: l10n.compressContext,
+                      onTap: lockTap(widget.onCompressContext),
+                    ),
                   DesktopContextMenuItem(
-                    icon: Lucide.package2,
-                    label: l10n.compressContext,
-                    onTap: lockTap(widget.onCompressContext),
+                    icon: Lucide.Eraser,
+                    label: l10n.bottomToolsSheetClearContext,
+                    onTap: lockTap(widget.onClearContext),
                   ),
-                DesktopContextMenuItem(
-                  icon: Lucide.Eraser,
-                  label: l10n.bottomToolsSheetClearContext,
-                  onTap: lockTap(widget.onClearContext),
-                ),
-              ],
-            );
+                ],
+              );
+            } catch (error) {
+              if (context.mounted) {
+                showAppSnackBar(
+                  context,
+                  message: error.toString(),
+                  type: NotificationType.error,
+                );
+              }
+            } finally {
+              _contextManagementMenuOpen = false;
+            }
           }
 
           actions.add(
@@ -2993,13 +3824,13 @@ class _ChatInputBarState extends State<ChatInputBar>
                 child: _CompactIconButton(
                   tooltip: l10n.contextManagement,
                   icon: Lucide.Eraser,
-                  onTap: _composerLocked ? null : showContextMenu,
+                  onTap: showContextMenu,
                 ),
               ),
               menu: DesktopContextMenuItem(
                 icon: Lucide.Eraser,
                 label: l10n.contextManagement,
-                onTap: _composerLocked ? null : showContextMenu,
+                onTap: showContextMenu,
               ),
             ),
           );
@@ -3051,7 +3882,8 @@ class _ChatInputBarState extends State<ChatInputBar>
 
         final maxW = constraints.maxWidth;
         int visibleCount = actions.length;
-        if (full > maxW) {
+        final combined = widget.showMoreButton && widget.onMore != null;
+        if (full + (combined ? spacing + plusButtonW : 0) > maxW) {
           // First pass: include as many as possible ignoring the +
           double used = 0;
           visibleCount = 0;
@@ -3081,7 +3913,7 @@ class _ChatInputBarState extends State<ChatInputBar>
           children.add(actions[i].builder());
         }
 
-        if (overflowItems.isNotEmpty) {
+        if (combined || overflowItems.isNotEmpty) {
           if (children.isNotEmpty) children.add(const SizedBox(width: spacing));
           final menuItems = overflowItems
               .map((e) => e.menu)
@@ -3090,15 +3922,22 @@ class _ChatInputBarState extends State<ChatInputBar>
             Container(
               key: _leftOverflowAnchorKey,
               child: _CompactIconButton(
+                key:
+                    reasoningActionIndex != null &&
+                        reasoningActionIndex >= visibleCount
+                    ? widget.reasoningButtonKey
+                    : null,
                 tooltip: l10n.chatInputBarMoreTooltip,
                 icon: Lucide.Plus,
-                onTap: () {
-                  showDesktopAnchoredMenu(
-                    context,
-                    anchorKey: _leftOverflowAnchorKey,
-                    items: menuItems,
-                  );
-                },
+                onTap: combined
+                    ? lockTap(() => widget.onMore!(menuItems))
+                    : () {
+                        showDesktopAnchoredMenu(
+                          context,
+                          anchorKey: _leftOverflowAnchorKey,
+                          items: menuItems,
+                        );
+                      },
               ),
             ),
           );
@@ -3404,6 +4243,7 @@ class _ChatInputBarState extends State<ChatInputBar>
 
   @override
   Widget build(BuildContext context) {
+    _configureNativeOwner(context);
     final theme = Theme.of(context);
     final settings = context.watch<SettingsProvider>();
     final selectedAsrService = settings.selectedAsrService;
@@ -3423,10 +4263,19 @@ class _ChatInputBarState extends State<ChatInputBar>
     final hasText = _controller.text.trim().isNotEmpty;
     final hasImages = _images.isNotEmpty;
     final hasDocs = _docs.isNotEmpty;
-    final hasInput = hasText || hasImages || hasDocs;
+    final hasInput = hasText || hasImages || hasDocs || _uiContext != null;
     _supportsImagesApiRouting(context);
     final bool isMobileLayout =
         MediaQuery.sizeOf(context).width < AppBreakpoints.tablet;
+    final voiceConversationActive =
+        _voiceConversation?.active == true || _omniCall != null;
+    final ordinaryCallAvailable =
+        widget.ttsProvider != null &&
+        asr != null &&
+        asr.canUse(selectedAsrService);
+    final showVoiceConversation =
+        !voiceConversationActive &&
+        (ordinaryCallAvailable || Platform.isAndroid);
     final expandedLayout = _expandedLayout;
     if (!expandedLayout) _scheduleExpandCheck();
     _hostDrawer = InteractiveDrawer.maybeControllerOf(context);
@@ -3502,10 +4351,12 @@ class _ChatInputBarState extends State<ChatInputBar>
                 ),
               if (widget.hasQueuedInput) ...[
                 _QueuedInputBanner(
-                  label: AppLocalizations.of(
-                    context,
-                  )!.chatInputBarQueuedPending,
+                  label:
+                      widget.queuedStatusLabel ??
+                      AppLocalizations.of(context)!.chatInputBarQueuedPending,
                   previewText: widget.queuedPreviewText,
+                  subtitle: widget.queuedSubtitle,
+                  paused: widget.queuedPaused,
                   cancelLabel: AppLocalizations.of(
                     context,
                   )!.chatInputBarQueuedCancel,
@@ -3641,6 +4492,28 @@ class _ChatInputBarState extends State<ChatInputBar>
                                             ),
                                     ),
                                 ],
+                                if (_uiContext case final attachment?)
+                                  Padding(
+                                    padding:
+                                        const EdgeInsetsDirectional.fromSTEB(
+                                          AppSpacing.md,
+                                          AppSpacing.xs,
+                                          AppSpacing.md,
+                                          AppSpacing.xs,
+                                        ),
+                                    child: UiComposerContextChip(
+                                      attachment: attachment,
+                                      onRemove: _composerLocked || _isSubmitting
+                                          ? null
+                                          : () {
+                                              setState(() => _uiContext = null);
+                                              widget
+                                                  .mediaController
+                                                  ?.onDraftChanged
+                                                  ?.call();
+                                            },
+                                    ),
+                                  ),
                                 if (hasDocs || hasImages)
                                   _buildInlineAttachmentPreviews(
                                     context,
@@ -3768,7 +4641,8 @@ class _ChatInputBarState extends State<ChatInputBar>
                                                       ),
                                                   readOnly:
                                                       _composerLocked ||
-                                                      _ownsVoiceSession,
+                                                      _ownsVoiceSession ||
+                                                      voiceConversationActive,
                                                   minLines: expandedLayout
                                                       ? null
                                                       : 1,
@@ -3909,70 +4783,36 @@ class _ChatInputBarState extends State<ChatInputBar>
                                               ),
                                               Row(
                                                 children: [
-                                                  if (widget
-                                                      .showMoreButton) ...[
-                                                    _CompactIconButton(
-                                                      tooltip: AppLocalizations.of(
-                                                        context,
-                                                      )!.chatInputBarMoreTooltip,
-                                                      icon: Lucide.Plus,
-                                                      active: widget.moreOpen,
-                                                      onTap: _composerLocked
-                                                          ? null
-                                                          : widget.onMore,
-                                                      childBuilder: (c) => AnimatedSwitcher(
-                                                        duration:
-                                                            const Duration(
-                                                              milliseconds: 200,
-                                                            ),
-                                                        transitionBuilder:
-                                                            (
-                                                              child,
-                                                              anim,
-                                                            ) => RotationTransition(
-                                                              turns:
-                                                                  Tween<double>(
-                                                                    begin: 0.85,
-                                                                    end: 1,
-                                                                  ).animate(
-                                                                    anim,
-                                                                  ),
-                                                              child:
-                                                                  FadeTransition(
-                                                                    opacity:
-                                                                        anim,
-                                                                    child:
-                                                                        child,
-                                                                  ),
-                                                            ),
-                                                        child: Icon(
-                                                          widget.moreOpen
-                                                              ? Lucide.X
-                                                              : Lucide.Plus,
-                                                          key: ValueKey(
-                                                            widget.moreOpen
-                                                                ? 'close'
-                                                                : 'add',
-                                                          ),
-                                                          size: 20,
-                                                          color: c,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                    const SizedBox(width: 8),
-                                                  ],
                                                   if (!isMobileLayout &&
                                                       (widget
                                                               .conversationId
                                                               ?.isNotEmpty ??
                                                           false))
                                                     _ContextUsageInputControl(
-                                                      onTap: _composerLocked
-                                                          ? null
-                                                          : widget
-                                                                .onOpenContextUsage,
+                                                      onTap: widget
+                                                          .onOpenContextUsage,
                                                     ),
-                                                  if (showVoiceInput) ...[
+                                                  if (showVoiceConversation) ...[
+                                                    _CompactIconButton(
+                                                      tooltip: AppLocalizations.of(
+                                                        context,
+                                                      )!.voiceConversationStart,
+                                                      icon: Lucide.Phone,
+                                                      onTap:
+                                                          _composerLocked ||
+                                                              widget.loading
+                                                          ? null
+                                                          : () => unawaited(
+                                                              _openVoiceCall(
+                                                                ordinaryAvailable:
+                                                                    ordinaryCallAvailable,
+                                                              ),
+                                                            ),
+                                                    ),
+                                                    const SizedBox(width: 8),
+                                                  ],
+                                                  if (showVoiceInput &&
+                                                      !voiceConversationActive) ...[
                                                     _CompactIconButton(
                                                       tooltip: AppLocalizations.of(
                                                         context,
@@ -3991,6 +4831,7 @@ class _ChatInputBarState extends State<ChatInputBar>
                                                   _CompactSendButton(
                                                     enabled:
                                                         hasInput &&
+                                                        !voiceConversationActive &&
                                                         !_composerLocked &&
                                                         !_hasUnreadyImages,
                                                     loading:
@@ -4089,12 +4930,16 @@ class _QueuedInputBanner extends StatelessWidget {
     required this.label,
     required this.cancelLabel,
     this.previewText,
+    this.subtitle,
+    this.paused = false,
     this.onCancel,
   });
 
   final String label;
   final String cancelLabel;
   final String? previewText;
+  final String? subtitle;
+  final bool paused;
   final VoidCallback? onCancel;
 
   @override
@@ -4124,9 +4969,11 @@ class _QueuedInputBanner extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(top: 2),
             child: Icon(
-              Icons.schedule_rounded,
+              paused ? LucideIcons.pause : LucideIcons.clock,
               size: 16,
-              color: theme.colorScheme.primary,
+              color: paused
+                  ? context.appColors.warning
+                  : theme.colorScheme.primary,
             ),
           ),
           const SizedBox(width: AppSpacing.xs),
@@ -4135,11 +4982,26 @@ class _QueuedInputBanner extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  label,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    fontWeight: AppFontWeights.semibold,
-                  ),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      label,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: AppFontWeights.semibold,
+                      ),
+                    ),
+                    if (subtitle != null)
+                      Text(
+                        subtitle!,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                  ],
                 ),
                 if (hasPreview) ...[
                   const SizedBox(height: 2),
@@ -4303,6 +5165,7 @@ double _reasoningButtonWidth(String label) {
 
 class _CompactIconButton extends StatelessWidget {
   const _CompactIconButton({
+    super.key,
     required this.icon,
     this.onTap,
     this.onLongPress,

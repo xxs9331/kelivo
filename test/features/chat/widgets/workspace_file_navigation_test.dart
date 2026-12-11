@@ -21,11 +21,14 @@ import 'package:Kelivo/core/services/workspace/workspace_tool_metadata.dart';
 import 'package:Kelivo/features/chat/widgets/workspace_tool_ui.dart';
 import 'package:Kelivo/features/workspace/widgets/files/file_browser.dart';
 import 'package:Kelivo/features/workspace/widgets/preview/file_preview.dart';
+import 'package:Kelivo/features/workspace/widgets/preview/code_file_preview.dart';
 import 'package:Kelivo/l10n/app_localizations.dart';
-import 'package:Kelivo/shared/widgets/markdown_with_highlight.dart';
+import 'package:Kelivo/shared/markdown/markdown_with_code_highlight.dart';
 import 'package:Kelivo/shared/widgets/snackbar.dart';
 
 import '../../../support/business_test_harness.dart';
+import '../../../support/file_browser_test_helpers.dart';
+import '../../../support/markdown_render_helpers.dart';
 
 class _Chat extends ChatService {
   _Chat(this.conversation);
@@ -92,8 +95,17 @@ void main() {
       );
     }
     if (find.byType(FileBrowser).evaluate().isNotEmpty) {
+      await waitForFileBrowserOperation(
+        tester,
+        tester
+            .state<FileBrowserState>(find.byType(FileBrowser))
+            .refreshEntries(),
+      );
+      await tester.pump();
+    }
+    if (find.byType(CodeFilePreview).evaluate().isNotEmpty) {
       await tester.runAsync(
-        tester.state<FileBrowserState>(find.byType(FileBrowser)).refreshEntries,
+        tester.state<CodeFilePreviewState>(find.byType(CodeFilePreview)).load,
       );
       await tester.pump();
     }
@@ -161,7 +173,11 @@ void main() {
                   ),
           ),
         );
-        await tester.tap(find.text('folder').first);
+        if (markdown) {
+          await tester.tapAt(markdownGlyphCenter(tester, 'folder'));
+        } else {
+          await tester.tap(find.text('folder').first);
+        }
         await settle(tester);
         expect(find.byType(FileBrowser), findsOneWidget);
         final browser = tester.widget<FileBrowser>(find.byType(FileBrowser));
@@ -177,6 +193,50 @@ void main() {
       }
     },
     variant: TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.macOS,
+    }),
+  );
+
+  testWidgets(
+    'related files opens a directory with its full path as the root label',
+    (tester) async {
+      const folderPath = '/workspace/folder';
+      await tester.pumpWidget(
+        harness(
+          WorkspaceToolCardBody(
+            part: WorkspaceToolPart(
+              id: 'list-dir',
+              toolName: 'list_dir',
+              metadata: WorkspaceToolMetadata(
+                tool: 'list_dir',
+                status: 'ok',
+                files: [
+                  for (var i = 0; i < 3; i++)
+                    WorkspaceToolFile(path: '/workspace/item_$i.txt'),
+                  const WorkspaceToolFile(
+                    path: folderPath,
+                    link: 'kelivo://workspace/folder',
+                    isDirectory: true,
+                  ),
+                ],
+              ).toJson(),
+            ),
+            conversationId: 'c1',
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('+1'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('folder'));
+      await settle(tester);
+
+      final browser = tester.widget<FileBrowser>(find.byType(FileBrowser));
+      expect(browser.root.path, p.join(root.path, 'folder'));
+      expect(browser.rootLabel, folderPath);
+    },
+    variant: const TargetPlatformVariant({
       TargetPlatform.android,
       TargetPlatform.macOS,
     }),

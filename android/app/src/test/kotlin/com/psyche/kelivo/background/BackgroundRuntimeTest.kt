@@ -5,6 +5,7 @@ import android.app.AppOpsManager
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Looper
 import android.os.PowerManager
 import android.view.View
@@ -15,6 +16,7 @@ import org.json.JSONObject
 import com.psyche.kelivo.workspace.WorkspacePlugin
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMethodCodec
 import org.junit.Assert.*
 import org.junit.Test
@@ -59,6 +61,90 @@ class BackgroundRuntimeTest {
     }
 
     private val app get() = RuntimeEnvironment.getApplication() as KelivoApplication
+
+    private class CallResult : MethodChannel.Result {
+        var ready = false
+        var errorCode: String? = null
+        override fun success(result: Any?) { ready = true }
+        override fun error(code: String, message: String?, details: Any?) { errorCode = code }
+        override fun notImplemented() { fail("voice service not implemented") }
+    }
+
+    @Test @Config(sdk = [34]) fun voiceCallKeepsMicrophoneServiceAliveAcrossScreenOffAndEndsFromNotification() {
+        val (runtime, m) = setup()
+        val result = CallResult()
+        runtime.startVoiceConversation(result)
+        assertFalse(result.ready)
+        assertTrue(runtime.shouldRunService())
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            runtime.foregroundServiceTypes())
+        val controller = Robolectric.buildService(GenerationForegroundService::class.java).create()
+        val service = controller.get()
+        service.onStartCommand(Intent(), 0, 1)
+        assertTrue(result.ready)
+        assertNull(result.errorCode)
+        val lock = ShadowPowerManager.getLatestWakeLock()
+        runtime.setForeground(false)
+        sync(m, 1, emptyList())
+        service.onTaskRemoved(Intent())
+        assertTrue(runtime.voiceConversationActive)
+        assertTrue(lock.isHeld)
+        assertEquals(android.app.Notification.CATEGORY_CALL, runtime.buildNotification().category)
+        assertEquals(GenerationForegroundService.STOP_VOICE,
+            shadowOf(runtime.buildNotification().actions.single().actionIntent).savedIntent.action)
+        service.onStartCommand(Intent().setAction(GenerationForegroundService.STOP_VOICE), 0, 2)
+        assertFalse(runtime.voiceConversationActive)
+        assertFalse(runtime.shouldRunService())
+        assertFalse(lock.isHeld)
+        controller.destroy()
+    }
+
+    @Test fun endingVoiceCallBeforeServiceCreationCancelsItsPendingReadyResult() {
+        val (runtime, _) = setup()
+        val result = CallResult()
+        runtime.startVoiceConversation(result)
+        runtime.endVoiceConversation()
+        val controller = Robolectric.buildService(GenerationForegroundService::class.java).create()
+        controller.get().onStartCommand(Intent(), 0, 1)
+        assertFalse(result.ready)
+        assertEquals("voice_call_cancelled", result.errorCode)
+        assertNull(runtime.service)
+        controller.destroy()
+    }
+
+    @Test @Config(sdk = [34]) fun endingCallKeepsTheServiceOfAnotherGeneration() {
+        val (runtime, m) = setup()
+        val enabled = mapOf<String, Any>("androidEnabled" to true)
+        sync(m, 1, listOf("a"), enabled)
+        val controller = Robolectric.buildService(GenerationForegroundService::class.java).create()
+        controller.get().onStartCommand(Intent(), 0, 1)
+        val result = CallResult()
+        runtime.startVoiceConversation(result)
+        assertTrue(result.ready)
+        assertNull(result.errorCode)
+        assertEquals("", shadowOf(runtime.buildNotification().contentIntent).savedIntent
+            .getStringExtra(BackgroundRuntime.CONVERSATION_EXTRA))
+        controller.get().onStartCommand(Intent().setAction(GenerationForegroundService.STOP_VOICE), 0, 2)
+        assertEquals(listOf("a"), runtime.tasks.map { it.id })
+        assertFalse(m.events.any { it.method == "cancelTasks" })
+        assertTrue(runtime.shouldRunService())
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, runtime.foregroundServiceTypes())
+        assertTrue(ShadowPowerManager.getLatestWakeLock().isHeld)
+        sync(m, 2, emptyList(), enabled)
+        assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
+        controller.destroy()
+    }
+
+    @Test fun failedVoiceServiceStartReportsErrorAndDropsItsCall() {
+        val (runtime, _) = setup()
+        val result = CallResult()
+        runtime.startVoiceConversation(result)
+        runtime.serviceFailed("service denied")
+        assertFalse(result.ready)
+        assertEquals("voice_service_failed", result.errorCode)
+        assertFalse(runtime.voiceConversationActive)
+        assertFalse(runtime.shouldRunService())
+    }
 
     @Test fun grantedScreenTimeToolRunsAfterItsActivityIsDestroyed() {
         val messenger = Messenger()

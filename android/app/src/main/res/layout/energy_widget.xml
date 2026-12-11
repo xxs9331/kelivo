@@ -1,0 +1,26 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent">
+    <ImageView android:id="@+id/energy_background" android:layout_width="match_parent" android:layout_height="match_parent" android:importantForAccessibility="no" android:scaleType="fitXY" android:src="@drawable/energy_widget_background"/>
+    <LinearLayout
+    android:id="@+id/energy_card" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="horizontal" android:baselineAligned="false" android:gravity="center_vertical" android:paddingHorizontal="18dp"
+    >
+    <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:gravity="top" android:baselineAligned="false">
+        <TextView android:id="@+id/energy_grade" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:paddingEnd="4dp" android:paddingTop="2dp" android:includeFontPadding="false" android:textSize="14sp"
+            android:fontFamily="sans-serif-medium" android:singleLine="true" android:forceDarkAllowed="false"/>
+        <TextView android:id="@+id/energy_score" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="@string/energy_pending" android:textSize="36sp" android:fontFamily="sans-serif-light"
+            android:includeFontPadding="false" android:textColor="#16362F" android:singleLine="true"/>
+    </LinearLayout>
+    <ImageView android:id="@+id/energy_divider" android:layout_width="1dp" android:layout_height="25dp"
+        android:layout_marginStart="14dp" android:importantForAccessibility="no" android:visibility="gone"/>
+    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+        android:layout_marginStart="12dp" android:orientation="vertical">
+        <TextView android:id="@+id/energy_hint" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:gravity="start" android:textSize="15sp" android:includeFontPadding="false" android:maxLines="2" android:ellipsize="end"/>
+        <TextView android:id="@+id/energy_advice" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:gravity="start" android:textSize="15sp" android:includeFontPadding="false" android:maxLines="1" android:ellipsize="end"/>
+    </LinearLayout>
+</LinearLayout>
+</FrameLayout>

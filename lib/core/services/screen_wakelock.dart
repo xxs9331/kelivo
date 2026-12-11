@@ -2,7 +2,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
-/// Keeps the mobile screen awake while conversation generation is in flight.
+/// Keeps the mobile screen awake during generation or an active voice call.
 ///
 /// Reference-counted: [acquire]/[release] track concurrent conversations.
 /// The last release starts a 10s debounce before the platform lock is dropped.
@@ -11,6 +11,7 @@ class ScreenWakelock {
   ScreenWakelock._();
 
   static bool _enabled = false;
+  static bool _voiceConversation = false;
   static int _holders = 0;
   static bool _held = false;
   static Timer? _releaseTimer;
@@ -28,6 +29,18 @@ class ScreenWakelock {
       _applyRelease();
     } else {
       _apply();
+    }
+  }
+
+  /// A call stays awake independently of the optional generation setting.
+  static void setVoiceConversation(bool active) {
+    _voiceConversation = active;
+    if (active || (_enabled && _holders > 0)) {
+      _releaseTimer?.cancel();
+      _releaseTimer = null;
+      _apply();
+    } else {
+      _applyRelease();
     }
   }
 
@@ -54,12 +67,12 @@ class ScreenWakelock {
 
   /// Re-apply the platform lock after resume (window flags can be lost).
   static void reassert() {
-    if (!_enabled || _holders <= 0) return;
+    if (!_voiceConversation && (!_enabled || _holders <= 0)) return;
     _applyPlatformHeld(true);
   }
 
   static void _apply() {
-    if (_enabled && _holders > 0) {
+    if (_voiceConversation || (_enabled && _holders > 0)) {
       _setPlatformHeld(true);
     }
   }
@@ -67,7 +80,7 @@ class ScreenWakelock {
   static void _applyRelease() {
     _releaseTimer?.cancel();
     _releaseTimer = null;
-    _setPlatformHeld(false);
+    _setPlatformHeld(_voiceConversation);
   }
 
   static void _scheduleRelease() {
@@ -151,6 +164,7 @@ class ScreenWakelock {
     _releaseTimer?.cancel();
     _releaseTimer = null;
     _enabled = false;
+    _voiceConversation = false;
     _holders = 0;
     _held = false;
     debugPlatformApply = platformApply;

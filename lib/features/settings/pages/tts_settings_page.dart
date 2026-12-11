@@ -5,6 +5,7 @@ import 'package:Kelivo/theme/app_font_weights.dart';
 import '../../../core/providers/settings_provider.dart';
 import '../../../core/providers/tts_provider.dart';
 import '../../../core/services/tts/tts_text_selection.dart';
+import '../../../utils/platform_utils.dart';
 import '../../../icons/lucide_adapter.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../shared/widgets/ios_switch.dart';
@@ -59,13 +60,16 @@ class TtsSettingsContent extends StatelessWidget {
           children: [
             _SettingsRow(
               title: l10n.ttsSettingsAutoPlayTitle,
-              subtitle: l10n.ttsSettingsAutoPlayDescription,
+              subtitle: PlatformUtils.isDesktopTarget
+                  ? l10n.ttsSettingsAutoPlayDescription
+                  : l10n.ttsSettingsStreamingAutoPlayDescription,
               trailing: IosSwitch(
                 value: settings.ttsAutoPlayAssistantReplies,
                 semanticLabel: l10n.ttsSettingsAutoPlayTitle,
-                onChanged: (value) => context
-                    .read<SettingsProvider>()
-                    .setTtsAutoPlayAssistantReplies(value),
+                onChanged: (value) async {
+                  await settings.setTtsAutoPlayAssistantReplies(value);
+                  if (!value) await tts.stopStreamingSpeech();
+                },
               ),
             ),
             _SettingsRow(

@@ -1,6 +1,7 @@
 import 'package:Kelivo/features/chat/utils/prompt_injection_selection.dart';
 import 'package:Kelivo/features/home/widgets/world_book_sheet.dart';
 import 'package:Kelivo/features/home/services/message_generation_service.dart';
+import 'package:Kelivo/features/home/services/voice_conversation_prompt.dart';
 import 'package:Kelivo/features/home/services/context_usage_service.dart';
 import 'package:Kelivo/features/home/controllers/generation_controller.dart';
 import 'package:Kelivo/features/home/controllers/stream_controller.dart'
@@ -8,6 +9,9 @@ import 'package:Kelivo/features/home/controllers/stream_controller.dart'
 import 'package:Kelivo/core/services/mcp/mcp_tool_service.dart';
 import 'package:Kelivo/core/services/workspace/workspace_tools_service.dart';
 import 'package:Kelivo/core/services/logging/context_logger.dart';
+import 'package:Kelivo/core/services/api/chat_api_service.dart';
+import 'package:Kelivo/features/home/services/tool_approval_service.dart';
+import 'package:Kelivo/features/home/services/ask_user_interaction_service.dart';
 import 'package:Kelivo/core/providers/settings_provider.dart';
 import 'package:Kelivo/features/home/widgets/conversation_system_prompt_button.dart';
 import 'package:flutter/material.dart';
@@ -17,7 +21,9 @@ import 'package:provider/provider.dart';
 import 'package:Kelivo/core/database/chat_database_repository.dart';
 import 'package:Kelivo/core/models/assistant.dart';
 import 'package:Kelivo/core/models/chat_message.dart';
+import 'package:Kelivo/core/models/message_part.dart';
 import 'package:Kelivo/core/models/conversation.dart';
+import 'package:Kelivo/core/models/context_operation.dart';
 import 'package:Kelivo/core/models/conversation_prompt_settings.dart';
 import 'package:Kelivo/core/models/instruction_injection.dart';
 import 'package:Kelivo/core/models/world_book.dart';
@@ -50,8 +56,9 @@ class _Chat extends ChatService {
   @override
   Future<void> updateConversationExtras(
     String id,
-    Map<String, dynamic> Function(Map<String, dynamic>) update,
-  ) async {
+    Map<String, dynamic> Function(Map<String, dynamic>) update, {
+    Conversation? expectedOwner,
+  }) async {
     extrasWrites++;
     await repository.updateConversationExtras(id, update);
     conversations[id] = (await repository.getConversation(id))!;
@@ -64,9 +71,12 @@ class _Chat extends ChatService {
       (await repository.getConversation(id))!.messageIds.length;
 
   @override
-  Future<List<ChatMessage>> loadSelectedContextMessages(
+  Future<List<ChatMessage>> loadSelectedMessageProjections(String id) =>
+      repository.getSelectedMessageProjections(id);
+
+  @override
+  Future<List<ChatMessage>> loadRawSelectedContextMessages(
     String id, {
-    required int truncateIndex,
     required int limit,
     String? throughRevisionId,
     bool includeFollowingAssistant = false,
@@ -74,7 +84,6 @@ class _Chat extends ChatService {
     historyReads++;
     return repository.getSelectedContextMessages(
       id,
-      truncateIndex: truncateIndex,
       limit: limit,
       throughRevisionId: throughRevisionId,
       includeFollowingAssistant: includeFollowingAssistant,
@@ -87,12 +96,28 @@ class _Routes extends Fake implements McpToolRouteSnapshot {}
 class _Stream extends Fake implements stream_ctrl.StreamController {}
 
 class _Generation extends Fake implements GenerationController {
+  _Generation({this.toolDefs = const []});
+  final List<Map<String, dynamic>> toolDefs;
+  ({String provider, String model})? toolModel;
   @override
   Map<String, String>? buildCustomHeaders(Assistant? assistant) => null;
   @override
   Map<String, dynamic>? buildCustomBody(Assistant? assistant) => null;
   @override
-  McpToolRouteSnapshot captureMcpToolRoutes(Assistant? assistant) => _Routes();
+  ToolCallHandler? buildToolCallHandler(
+    SettingsProvider settings,
+    Assistant? assistant, {
+    ToolApprovalService? approvalService,
+    AskUserInteractionService? askUserService,
+    String? conversationId,
+    McpToolRouteSnapshot? mcpRouteSnapshot,
+    WorkspaceToolContext? workspaceContext,
+  }) => null;
+  @override
+  McpToolRouteSnapshot captureMcpToolRoutes(
+    Assistant? assistant, {
+    String? conversationId,
+  }) => _Routes();
   @override
   List<Map<String, dynamic>> buildToolDefinitions(
     SettingsProvider settings,
@@ -103,7 +128,10 @@ class _Generation extends Fake implements GenerationController {
     McpToolRouteSnapshot? mcpRouteSnapshot,
     WorkspaceToolContext? workspaceContext,
     String? conversationId,
-  }) => [];
+  }) {
+    toolModel = (provider: providerKey, model: modelId);
+    return toolDefs;
+  }
 }
 
 void main() {
@@ -177,6 +205,116 @@ void main() {
       contextProvider: context,
     );
   }
+
+  testWidgets(
+    'phone instructions are request-only and preserve the assistant persona',
+    (tester) async {
+      await mount(tester);
+      await tester.runAsync(() async {
+        const assistant = Assistant(
+          id: 'assistant',
+          name: 'A',
+          systemPrompt: 'PERSONA_KEEP',
+        );
+        final controller = _Generation(
+          toolDefs: [
+            {
+              'function': {'name': 'phone_control'},
+            },
+          ],
+        );
+        await settings.setVoicePhoneControlEnabled(true);
+        await settings.setVoiceModel(
+          thinking: true,
+          providerKey: 'Thinking',
+          modelId: 'tool-model',
+        );
+        final generation = MessageGenerationService(
+          chatService: chat,
+          messageBuilderService: builder,
+          generationController: controller,
+          streamController: _Stream(),
+          contextProvider: context,
+        );
+        Future<PreparedGeneration> prepare(
+          bool phone,
+        ) => generation.prepareApiMessagesWithInjections(
+          messages: [
+            ChatMessage(
+              id: 'old-answer',
+              conversationId: 'one',
+              role: 'assistant',
+              reasoningText: 'OLD_THOUGHTS',
+              parts: const [
+                ToolCallPart(
+                  '{"id":"old-tool","name":"fetch","arguments":{},"content":"OLD_TOOL_DUMP"}',
+                ),
+                TextPart('OLD_ANSWER_KEEP'),
+              ],
+            ),
+            ChatMessage(
+              id: 'user',
+              conversationId: 'one',
+              role: 'user',
+              content: '你好',
+            ),
+          ],
+          versionSelections: {},
+          currentConversation: chat.getConversation('one'),
+          settings: settings,
+          assistant: assistant,
+          assistantId: assistant.id,
+          providerKey: 'test',
+          modelId: 'model',
+          voiceConversation: phone,
+        );
+        final spoken = await prepare(true);
+        expect(controller.toolModel, (
+          provider: 'Thinking',
+          model: 'tool-model',
+        ));
+        final system = spoken.apiMessages
+            .where((m) => m['role'] == 'system')
+            .map((m) => m['content'])
+            .join('\n');
+        expect(system, contains('PERSONA_KEEP'));
+        expect(system, contains('verified_foreground'));
+        expect(system, contains(voiceConversationPrompt));
+        expect(spoken.apiMessages.last['content'], '你好');
+        expect(
+          spoken.apiMessages.map((m) => m['content']).join('\n'),
+          contains('OLD_ANSWER_KEEP'),
+        );
+        expect(spoken.apiMessages.where((m) => m['role'] == 'tool'), isEmpty);
+        expect(
+          spoken.apiMessages.where((m) => m.containsKey('reasoning_content')),
+          isEmpty,
+        );
+        await settings.setVoicePhoneControlEnabled(false);
+        final muted = await prepare(true);
+        expect(
+          muted.apiMessages.map((m) => m['content']).join('\n'),
+          isNot(contains('verified_foreground')),
+        );
+        final typed = await prepare(false);
+        expect(
+          typed.apiMessages.map((m) => m['content']).join('\n'),
+          contains('verified_foreground'),
+        );
+        expect(controller.toolModel?.provider, isNot('Thinking'));
+        expect(
+          typed.apiMessages.where((m) => m['role'] == 'tool').single['content'],
+          'OLD_TOOL_DUMP',
+        );
+        expect(
+          typed.apiMessages.map((m) => m['content']).join('\n'),
+          isNot(contains(voiceConversationPrompt)),
+        );
+        expect(chat.getConversation('one')!.extras, {'keep': true});
+        expect(assistant.systemPrompt, 'PERSONA_KEEP');
+      });
+    },
+  );
 
   testWidgets(
     'prepared request carries its original configuration into generation',
@@ -285,6 +423,101 @@ void main() {
       });
     },
   );
+
+  for (final position in [
+    WorldBookInjectionPosition.topOfChat,
+    WorldBookInjectionPosition.bottomOfChat,
+    WorldBookInjectionPosition.atDepth,
+  ]) {
+    for (final role in [
+      WorldBookInjectionRole.user,
+      WorldBookInjectionRole.assistant,
+    ]) {
+      for (final fixedStart in [false, true]) {
+        testWidgets(
+          'history limit precedes lore: $position $role fixed=$fixedStart',
+          (tester) async {
+            await mount(tester);
+            await tester.runAsync(() async {
+              await books.addBook(
+                WorldBook(
+                  id: 'limited',
+                  entries: [
+                    WorldBookEntry(
+                      id: 'always',
+                      content: 'ACTIVE_LORE',
+                      constantActive: true,
+                      position: position,
+                      role: role,
+                      injectDepth: 0,
+                    ),
+                    const WorldBookEntry(
+                      id: 'old',
+                      content: 'OLD_TRIGGER_LORE',
+                      keywords: ['OLD_QUESTION'],
+                      scanDepth: 200,
+                    ),
+                  ],
+                ),
+              );
+              await books.setActiveBookIds([
+                'limited',
+              ], assistantId: 'assistant');
+              final generation = MessageGenerationService(
+                chatService: chat,
+                messageBuilderService: builder,
+                generationController: _Generation(),
+                streamController: _Stream(),
+                contextProvider: context,
+              );
+              final packed = await generation.assembleUnprocessedRequestContext(
+                fixedContextStart: fixedStart,
+                messages: [
+                  for (final entry in [
+                    ('old-user', 'user', 'OLD_QUESTION'),
+                    ('old-assistant', 'assistant', 'OLD_ANSWER'),
+                    ('current-user', 'user', 'CURRENT_QUESTION'),
+                  ])
+                    ChatMessage(
+                      id: entry.$1,
+                      role: entry.$2,
+                      content: entry.$3,
+                      conversationId: 'one',
+                    ),
+                ],
+                versionSelections: {},
+                currentConversation: null,
+                settings: settings,
+                assistant: const Assistant(
+                  id: 'assistant',
+                  name: 'A',
+                  limitContextMessages: true,
+                  contextMessageSize: 1,
+                ),
+                assistantId: 'assistant',
+                providerKey: 'test',
+                modelId: 'model',
+                persistWorldBookActivation: false,
+              );
+              final contents = packed.apiMessages
+                  .map((m) => m['content'])
+                  .join('\n');
+              expect(contents, contains('CURRENT_QUESTION'));
+              expect(contents, contains('ACTIVE_LORE'));
+              expect(contents.contains('OLD_QUESTION'), fixedStart);
+              expect(contents.contains('OLD_ANSWER'), fixedStart);
+              expect(contents.contains('OLD_TRIGGER_LORE'), fixedStart);
+              final realUsers = packed.apiMessages.where(
+                (m) =>
+                    m.containsKey(MessageBuilderService.internalRevisionIdKey),
+              );
+              expect(realUsers.last['content'], 'CURRENT_QUESTION');
+            });
+          },
+        );
+      }
+    }
+  }
 
   testWidgets(
     'context previews inject timed lore without persisting activation',
@@ -553,7 +786,17 @@ void main() {
         await tester.tap(find.text('Save'));
         await tester.pumpAndSettle();
         await tester.runAsync(() async {
-          // Wait for the save transaction before reading its result.
+          for (
+            var i = 0;
+            i < 100 &&
+                chat
+                        .getConversation('one')!
+                        .extras[ConversationPromptSettings.systemPromptKey] !=
+                    'Only this conversation';
+            i++
+          ) {
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
           final saved = await repository.getConversation('one');
           expect(
             saved!.extras[ConversationPromptSettings.systemPromptKey],
@@ -567,6 +810,7 @@ void main() {
             isFalse,
           );
         });
+        await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const ValueKey('conversation-system-prompt-button')),
         );
@@ -574,6 +818,17 @@ void main() {
         await tester.tap(find.text('Use assistant prompt'));
         await tester.pumpAndSettle();
         await tester.runAsync(() async {
+          for (
+            var i = 0;
+            i < 100 &&
+                chat
+                    .getConversation('one')!
+                    .extras
+                    .containsKey(ConversationPromptSettings.systemPromptKey);
+            i++
+          ) {
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
           final saved = await repository.getConversation('one');
           expect(
             saved!.extras.containsKey(
@@ -802,6 +1057,150 @@ void main() {
         // Regenerating before the trigger must not count later conversation messages.
         expect(await inject([history.first]), hasLength(1));
         expect(chat.getConversation('one')!.extras['keep'], isTrue);
+      });
+    },
+  );
+
+  testWidgets(
+    'compression preserves real-message timers while scans use effective history',
+    (tester) async {
+      await mount(tester);
+      await tester.runAsync(() async {
+        await books.addBook(
+          const WorldBook(
+            id: 'timed',
+            entries: [
+              WorldBookEntry(
+                id: 'sticky',
+                content: 'STICKY',
+                keywords: ['dragon'],
+                scanDepth: 1,
+                sticky: 2,
+                cooldown: 2,
+                delay: 3,
+              ),
+              WorldBookEntry(
+                id: 'delayed',
+                content: 'DELAYED',
+                constantActive: true,
+                delay: 6,
+              ),
+              WorldBookEntry(
+                id: 'original-only',
+                content: 'ORIGINAL_ONLY',
+                keywords: ['old-secret'],
+                scanDepth: 200,
+              ),
+            ],
+          ),
+        );
+        await books.setActiveBookIds(['timed'], assistantId: 'assistant');
+        final history = <ChatMessage>[];
+        Future<ChatMessage> add(String role, String content) async {
+          final message = ChatMessage(
+            id: 'clock-${history.length}',
+            conversationId: 'one',
+            role: role,
+            content: content,
+          );
+          history.add(message);
+          await repository.putMessage(message);
+          chat.conversations['one'] = (await repository.getConversation(
+            'one',
+          ))!;
+          return message;
+        }
+
+        Future<String> inject(
+          List<ChatMessage> source, {
+          bool preview = false,
+        }) async {
+          final messages = builder.buildApiMessages(
+            messages: source,
+            versionSelections: {},
+            currentConversation: chat.getConversation('one'),
+          );
+          await builder.injectWorldBookPrompts(
+            messages,
+            'assistant',
+            conversation: chat.getConversation('one'),
+            sourceMessages: source,
+            persistActivation: !preview,
+          );
+          return messages.map((message) => message['content']).join('\n');
+        }
+
+        await add('user', 'old-secret');
+        await add('assistant', 'away');
+        final trigger = await add('user', 'dragon');
+        expect(await inject([trigger]), contains('STICKY'));
+        final snapshot = await repository.readContextSnapshot('one');
+        await repository.appendContextOperation(
+          'one',
+          ContextOperation(
+            id: 'summary',
+            kind: ContextOperationKind.compress,
+            anchorGroupId: trigger.id,
+            appliedAfterGroupId: trigger.id,
+            sourceGroups: history.map(ContextHistory.group).toList(),
+            dependencies: const [],
+            createdAt: DateTime(2026),
+            summary: 'Summary without keyword triggers',
+            originalSummary: 'Summary without keyword triggers',
+          ),
+          expectedFingerprint: snapshot.fingerprint,
+        );
+        final summaryOnly = await repository.getEffectiveContextMessages(
+          'one',
+          limit: 100,
+        );
+        expect(summaryOnly, hasLength(1));
+        final preview = await inject(summaryOnly, preview: true);
+        expect(preview, contains('STICKY'));
+        expect(preview, isNot(contains('DELAYED')));
+        expect(preview, isNot(contains('ORIGINAL_ONLY')));
+        expect(
+          (chat.getConversation('one')!.extras[WorldBookActivation.extrasKey]
+              as Map)['messageCount'],
+          3,
+        );
+        final pending = ChatMessage(
+          id: 'not-submitted',
+          conversationId: 'one',
+          role: 'user',
+          content: 'away',
+        );
+        expect(
+          await inject([...summaryOnly, pending], preview: true),
+          contains('STICKY'),
+        );
+        await add('assistant', 'away');
+        await add('user', 'away');
+        final retained = await repository.getEffectiveContextMessages(
+          'one',
+          limit: 1,
+        );
+        final sticky = await inject(retained);
+        expect(sticky, contains('STICKY'));
+        expect(sticky, isNot(contains('DELAYED')));
+        expect(sticky, isNot(contains('ORIGINAL_ONLY')));
+        await add('assistant', 'away');
+        await add('user', 'dragon');
+        final cooling = await inject(
+          await repository.getEffectiveContextMessages('one', limit: 1),
+        );
+        expect(cooling, isNot(contains('STICKY')));
+        expect(cooling, contains('DELAYED'));
+        expect(cooling, isNot(contains('ORIGINAL_ONLY')));
+        expect(
+          (chat.getConversation('one')!.extras[WorldBookActivation.extrasKey]
+              as Map)['messageCount'],
+          7,
+        );
+        // A historical request still excludes all later real messages.
+        final historical = await inject([history.first], preview: true);
+        expect(historical, isNot(contains('DELAYED')));
+        expect(historical, isNot(contains('STICKY')));
       });
     },
   );

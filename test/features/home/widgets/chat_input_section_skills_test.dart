@@ -1,3 +1,4 @@
+import 'package:Kelivo/desktop/desktop_context_menu.dart';
 import 'dart:io';
 
 import 'package:Kelivo/core/models/assistant.dart';
@@ -40,6 +41,7 @@ void main() {
     WidgetTester tester, {
     double width = 800,
     bool empty = false,
+    ValueChanged<List<DesktopContextMenuItem>>? onMore,
   }) async {
     tester.view.physicalSize = const Size(1000, 700);
     tester.view.devicePixelRatio = 1;
@@ -103,6 +105,7 @@ void main() {
                     inputController: controller,
                     mediaController: ChatInputBarController(),
                     isTablet: false,
+                    onMore: onMore,
                     isLoading: false,
                     isToolModel: (_, _) => true,
                     isReasoningModel: (_, _) => false,
@@ -126,6 +129,21 @@ void main() {
     await tester.pumpAndSettle();
     return chat;
   }
+
+  testWidgets('compact composer has one plus for attachments and overflow', (
+    tester,
+  ) async {
+    List<DesktopContextMenuItem>? actions;
+    await pumpComposer(tester, width: 155, onMore: (items) => actions = items);
+    final context = tester.element(find.byType(ChatInputBar));
+    final more = find.byTooltip(
+      AppLocalizations.of(context)!.chatInputBarMoreTooltip,
+    );
+    expect(more, findsOneWidget);
+    await tester.tap(more);
+    expect(actions, isNotNull);
+    expect(actions, isNotEmpty);
+  });
 
   testWidgets(
     'desktop skills entry edits the current chat and updates its active state',

@@ -204,6 +204,89 @@ func TestPairSingleUseExpiryAndRevocation(t *testing.T) {
 	}
 }
 
+func TestRecoveryPairingReusablePersistentAndIndependent(t *testing.T) {
+	s, h := testService(t)
+	code, err := s.recoveryCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	if err := s.db.QueryRow("SELECT value FROM meta WHERE key='recovery_pair_hash'").Scan(&stored); err != nil || stored != hash(code) || len(code) != 64 {
+		t.Fatal("recovery code must be strong and stored only as a hash")
+	}
+	temporary, err := s.pairCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"first", "second"} {
+		status, b := request(t, h, "POST", "/v1/pair/claim", "", map[string]string{"code": code, "deviceId": id})
+		if status != 200 {
+			t.Fatal(status, string(b))
+		}
+	}
+	// Recovery claims must not consume a pending one-time code.
+	body := map[string]string{"code": temporary, "deviceId": "temporary"}
+	if status, b := request(t, h, "POST", "/v1/pair/claim", "", body); status != 200 {
+		t.Fatal(status, string(b))
+	}
+	if status, _ := request(t, h, "POST", "/v1/pair/claim", "", body); status != 401 {
+		t.Fatal("temporary code became reusable", status)
+	}
+	var path string
+	if err := s.db.QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openService(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.db.Close()
+	h2 := httptest.NewServer(reopened.routes())
+	defer h2.Close()
+	if status, b := request(t, h2, "POST", "/v1/pair/claim", "", map[string]string{"code": code, "deviceId": "after-restart"}); status != 200 {
+		t.Fatal(status, string(b))
+	}
+}
+
+func TestRecoveryPairingRotationRevocationAndExistingTokens(t *testing.T) {
+	s, h := testService(t)
+	old, err := s.recoveryCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, b := request(t, h, "POST", "/v1/pair/claim", "", map[string]string{"code": old, "deviceId": "existing"})
+	if status != 200 {
+		t.Fatal(status, string(b))
+	}
+	var out struct {
+		Token string `json:"deviceToken"`
+	}
+	if err := json.Unmarshal(b, &out); err != nil || out.Token == "" {
+		t.Fatal("missing token", err)
+	}
+	code, err := s.recoveryCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{old, "", "incorrect"} {
+		if status, _ := request(t, h, "POST", "/v1/pair/claim", "", map[string]string{"code": invalid, "deviceId": "new"}); status != 401 {
+			t.Fatal("invalid recovery code accepted", status)
+		}
+	}
+	if status, b := request(t, h, "POST", "/v1/pair/claim", "", map[string]string{"code": code, "deviceId": "new"}); status != 200 {
+		t.Fatal(status, string(b))
+	}
+	if _, err := s.db.Exec("DELETE FROM meta WHERE key='recovery_pair_hash'"); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := request(t, h, "POST", "/v1/pair/claim", "", map[string]string{"code": code, "deviceId": "revoked"}); status != 401 {
+		t.Fatal("revoked recovery code accepted", status)
+	}
+	if status, b := request(t, h, "GET", "/v1/state", out.Token, nil); status != 200 {
+		t.Fatal("rotation/revocation must preserve existing device tokens", status, string(b))
+	}
+}
+
 func TestIdempotenceLWWAndPermanentDelete(t *testing.T) {
 	s, h := testService(t)
 	a := pair(t, s, h, "a")

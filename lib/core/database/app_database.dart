@@ -5,6 +5,7 @@ import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:sqlite3/common.dart' show AllowedArgumentCount, CommonDatabase;
 
+import '../../features/intelligent_ui/catalog/ui_budgets.dart';
 import '../../utils/app_directories.dart';
 import 'schema_versions.dart';
 
@@ -739,7 +740,55 @@ class SyncStateRows extends Table {
   Set<Column<Object>> get primaryKey => {key};
 }
 
+/// Per-revision UI overrides; the composite primary-key index also serves
+/// owner lookups. The FTS rowid is derived and never part of durable identity.
+class GenUiSurfaceStateRows extends Table {
+  TextColumn get revisionId =>
+      text().references(MessageRows, #id, onDelete: KeyAction.cascade)();
+  TextColumn get surfaceKey =>
+      text()
+      // ignore: recursive_getters
+      .check(surfaceKey.isNotValue(''))();
+  TextColumn get sourceHash =>
+      text()
+      // ignore: recursive_getters
+      .check(sourceHash.isNotValue(''))();
+  IntColumn get stateVersion => integer()
+      .check(
+        const CustomExpression<bool>(
+          "typeof(state_version) = 'integer' AND state_version > 0",
+        ),
+      )
+      .withDefault(const Constant(1))();
+  TextColumn get stateJson => text()
+      // IS rejects missing keys instead of NULL, which SQLite CHECK accepts.
+      // CASE prevents JSON functions from inspecting malformed input.
+      .check(
+        const CustomExpression<bool>(
+          'length(CAST(state_json AS BLOB)) <= ${UiBudgets.stateBytes} AND '
+          'CASE WHEN json_valid(state_json) THEN '
+          "json_type(state_json) IS 'object' AND "
+          "json_type(state_json, '\$.inputs') IS 'object' AND "
+          "json_type(state_json, '\$.view') IS 'object' ELSE 0 END",
+        ),
+      )
+      .withDefault(const Constant('{"inputs":{},"view":{}}'))();
+  TextColumn get searchText => text()
+      .check(
+        const CustomExpression<bool>(
+          'length(CAST(search_text AS BLOB)) <= ${UiBudgets.searchTextBytes}',
+        ),
+      )
+      .withDefault(const Constant(''))();
+  IntColumn get updatedAt =>
+      integer().map(const MicrosecondDateTimeConverter())();
+
+  @override
+  Set<Column<Object>> get primaryKey => {revisionId, surfaceKey};
+}
+
 @DriftDatabase(
+  include: {'gen_ui_search.drift'},
   tables: [
     ConversationRows,
     MessageRows,
@@ -772,6 +821,7 @@ class SyncStateRows extends Table {
     ExtensionEntityRows,
     SyncChangeLogRows,
     SyncStateRows,
+    GenUiSurfaceStateRows,
   ],
 )
 class AppDatabase extends _$AppDatabase {
@@ -783,13 +833,11 @@ class AppDatabase extends _$AppDatabase {
   // per-conversation model override; schema 3 lays the extension groundwork
   // (extras_json columns, message updated_at/sender_id, tombstone_rows,
   // extension_entity_rows) so later features can ship without further
-  // migrations. Every version outside [publishedSchemaVersions] belongs to an
-  // unpublished or future format and is rejected.
-  static const currentSchemaVersion = 4;
+  // migrations. Custom schema 4 adds sync tables; official schema 5 adds GenUI.
+  // Schema 6 combines both published contracts without rewriting existing data.
+  static const currentSchemaVersion = 6;
 
-  /// Every schema that has ever shipped. A file at any of these can be
-  /// upgraded by `SchemaMigrations`; anything else is rejected outright.
-  static const publishedSchemaVersions = <int>{1, 2, 3, 4};
+  static const publishedSchemaVersions = <int>{1, 2, 3, 4, 5, 6};
 
   /// Whether a live application connection may use a file as-is: either freshly
   /// created (0) or already at the current schema.
@@ -815,10 +863,12 @@ class AppDatabase extends _$AppDatabase {
       'kelivo_sqlite_on_opening_isolate';
   static const _maxExecutionIsolateProbeSamples = 1000;
 
-  factory AppDatabase.open({File? file}) {
+  factory AppDatabase.open({File? file, bool requireExisting = false}) {
     final databaseFile = file;
     if (databaseFile != null) {
-      return AppDatabase(_openExecutor(databaseFile));
+      return AppDatabase(
+        _openExecutor(databaseFile, requireExisting: requireExisting),
+      );
     }
     return AppDatabase(
       LazyDatabase(() async {
@@ -826,16 +876,30 @@ class AppDatabase extends _$AppDatabase {
         if (!await dir.exists()) {
           await dir.create(recursive: true);
         }
-        return _openExecutor(File('${dir.path}/$databaseFileName'));
+        return _openExecutor(
+          File('${dir.path}/$databaseFileName'),
+          requireExisting: requireExisting,
+        );
       }),
     );
   }
 
-  static QueryExecutor _openExecutor(File file) {
+  static QueryExecutor _openExecutor(
+    File file, {
+    bool requireExisting = false,
+  }) {
+    if (requireExisting &&
+        FileSystemEntity.typeSync(file.path, followLinks: false) !=
+            FileSystemEntityType.file) {
+      throw StateError('database_missing_with_prior_data');
+    }
     final openingIsolatePort = Isolate.current.controlPort;
     return NativeDatabase.createInBackground(
       file,
       setup: (database) {
+        if (requireExisting && database.userVersion == 0) {
+          throw StateError('database_missing_with_prior_data');
+        }
         if (!AppDatabase.acceptsLiveSchema(database.userVersion)) {
           throw StateError('database_schema_version');
         }
@@ -964,6 +1028,23 @@ FROM probe;
         await m.createTable(schema.syncChangeLogRows);
         await m.createTable(schema.syncStateRows);
         await m.create(schema.idxSyncPending);
+      },
+      from4To5: (m, schema) async {
+        await m.createTable(schema.genUiSurfaceStateRows);
+        // The composite PK creates the ordinary owner index with the table.
+        await m.create(schema.genUiSurfaceSearch);
+        await m.create(schema.genUiStateSearchInsert);
+        await m.create(schema.genUiStateSearchUpdate);
+        await m.create(schema.genUiStateSearchDelete);
+      },
+      from5To6: (m, schema) async {
+        await m.createTable(schema.syncChangeLogRows);
+        await m.createTable(schema.syncStateRows);
+        // Custom v4 databases already created this index on their way to v5.
+        await customStatement(
+          'CREATE INDEX IF NOT EXISTS idx_sync_pending '
+          'ON sync_change_log_rows (kind, entity_id, local_seq)',
+        );
       },
     ),
     beforeOpen: (details) async {

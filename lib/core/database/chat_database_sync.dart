@@ -2,6 +2,173 @@ part of 'chat_database_repository.dart';
 
 /// Sync uses the gateway's existing connection and repository serializers.
 extension ChatDatabaseSync on ChatDatabaseRepository {
+  Future<List<dynamic>> _syncContextOperations(String id) async {
+    final row =
+        await (_db.select(_db.extensionEntityRows)..where(
+              (r) =>
+                  r.kind.equals(ContextOperation.entityKind) & r.id.equals(id),
+            ))
+            .getSingleOrNull();
+    return row == null ? [] : jsonDecode(row.payload) as List<dynamic>;
+  }
+
+  Future<List<Map<String, dynamic>>> serverChatChanges({
+    int? after,
+    String? conversationId,
+  }) async {
+    final keys = conversationId != null
+        ? await _db
+              .customSelect(
+                "SELECT 'conversation' AS kind,id AS entity_id FROM conversation_rows WHERE id=?",
+                variables: [Variable(conversationId)],
+              )
+              .get()
+        : after == null
+        ? await _db
+              .customSelect(
+                "SELECT 'conversation' AS kind,id AS entity_id FROM conversation_rows UNION ALL SELECT 'message',id FROM message_rows",
+              )
+              .get()
+        : await _db
+              .customSelect(
+                'SELECT DISTINCT kind,entity_id FROM sync_change_log_rows WHERE local_seq>? ORDER BY kind,entity_id',
+                variables: [Variable(after)],
+              )
+              .get();
+    final records = <Map<String, dynamic>>[];
+    for (final key in keys) {
+      final kind = key.read<String>('kind');
+      final id = key.read<String>('entity_id');
+      final stamp = await syncState('record:$kind:$id');
+      Map<String, dynamic>? payload;
+      if (kind == 'conversation') {
+        final conversation = await getConversation(id);
+        if (conversation != null) {
+          payload = conversation.toJson()
+            ..['messageIds'] = <String>[]
+            ..['versionSelections'] = <String, int>{}
+            ..['selectedRevisions'] = await _syncSelectedRevisions(id)
+            ..['contextOperations'] = await _syncContextOperations(id);
+          // Workspace paths and device permissions belong to the device.
+          payload['extras'] = Map<String, dynamic>.from(conversation.extras)
+            ..removeWhere(
+              (key, _) =>
+                  key.startsWith('workspace.') ||
+                  key == ToolPermissionMode.extrasKey,
+            );
+        }
+      } else {
+        final row = await (_db.select(
+          _db.messageRows,
+        )..where((r) => r.id.equals(id))).getSingleOrNull();
+        if (row != null) {
+          final message = await _messageFromRowWithParts(row);
+          final artifacts = await (_db.select(
+            _db.providerArtifactRows,
+          )..where((r) => r.revisionId.equals(id))).get();
+          final prompt = await getMessagePrompt(id);
+          payload = message.toJson()
+            ..['content'] = ''
+            ..['messageOrder'] = row.messageOrder
+            ..['senderId'] = row.senderId
+            ..['providerArtifacts'] = {
+              for (final artifact in artifacts) artifact.kind: artifact.payload,
+            }
+            ..['prompt'] = prompt == null
+                ? null
+                : {
+                    'payload': prompt.payload,
+                    'carriesMemorySnapshot': prompt.carriesMemorySnapshot,
+                  }
+            ..['parts'] = [
+              for (final part in message.parts)
+                {'kind': part.kind, 'payload': part.encodePayload()},
+            ];
+        }
+      }
+      records.add({
+        'kind': kind,
+        'id': id,
+        'deleted': payload == null,
+        'baseSeq': stamp == null
+            ? 0
+            : (jsonDecode(stamp) as Map)['serverSeq'] ?? 0,
+        'payload': payload,
+      });
+    }
+    return records;
+  }
+
+  Future<void> confirmServerChatRecords(List<SyncRecord> records) async {
+    await setSyncState('applying', '1');
+    try {
+      for (final record in records) {
+        final stamp = DateTime.fromMicrosecondsSinceEpoch(
+          record.updatedAt,
+          isUtc: true,
+        );
+        if (!record.deleted) {
+          if (record.kind == 'conversation') {
+            await (_db.update(_db.conversationRows)
+                  ..where((r) => r.id.equals(record.id)))
+                .write(ConversationRowsCompanion(updatedAt: Value(stamp)));
+          } else {
+            await (_db.update(_db.messageRows)
+                  ..where((r) => r.id.equals(record.id)))
+                .write(MessageRowsCompanion(updatedAt: Value(stamp)));
+          }
+        }
+        await setSyncState(
+          'record:${record.kind}:${record.id}',
+          jsonEncode({
+            ...record.toJson(),
+            'serverSeq': record.serverSeq,
+            'payload': record.deleted
+                ? null
+                : {'messageOrder': record.payload?['messageOrder']},
+          }),
+        );
+        await (_db.delete(_db.syncChangeLogRows)..where(
+              (r) => r.kind.equals(record.kind) & r.entityId.equals(record.id),
+            ))
+            .go();
+      }
+    } finally {
+      await setSyncState('applying', null);
+    }
+  }
+
+  Future<bool> serverChatNeedsApply(SyncRecord record) async {
+    final saved = await syncState('record:${record.kind}:${record.id}');
+    return saved == null ||
+        ((jsonDecode(saved) as Map)['serverSeq'] as int? ?? 0) <
+            record.serverSeq;
+  }
+
+  Future<List<SyncRecord>> serverChatPendingVersions() async {
+    final keys = await _db
+        .customSelect(
+          'SELECT DISTINCT kind,entity_id FROM sync_change_log_rows',
+        )
+        .get();
+    final versions = <SyncRecord>[];
+    for (final key in keys) {
+      final saved = await syncState(
+        'record:${key.read<String>('kind')}:${key.read<String>('entity_id')}',
+      );
+      // Preserve unconfirmed local data instead of silently dropping it.
+      if (saved == null) throw StateError('server_chat_missing_version');
+      final version = SyncRecord.fromJson(
+        Map<String, dynamic>.from(jsonDecode(saved) as Map),
+      );
+      if (version.serverSeq <= 0) {
+        throw StateError('server_chat_missing_version');
+      }
+      versions.add(version);
+    }
+    return versions;
+  }
+
   Future<Map<String, String>> _syncSelectedRevisions(
     String conversation,
   ) async {
@@ -45,6 +212,13 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
     _db.syncStateRows,
   )..where((r) => r.key.equals(key))).getSingleOrNull())?.value;
 
+  Future<Map<String, String>> syncStateWithPrefix(String prefix) async {
+    final rows = await (_db.select(
+      _db.syncStateRows,
+    )..where((row) => row.key.substr(1, prefix.length).equals(prefix))).get();
+    return {for (final row in rows) row.key: row.value};
+  }
+
   Future<void> setSyncState(String key, String? value) async {
     if (value == null) {
       await (_db.delete(
@@ -64,6 +238,10 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
             ..where((r) => r.isStreaming.equals(true))
             ..limit(1))
           .getSingleOrNull() !=
+      null;
+
+  Future<bool> get syncHasPendingChanges async =>
+      await (_db.select(_db.syncChangeLogRows)..limit(1)).getSingleOrNull() !=
       null;
 
   Future<void> prepareSync(String serverId) => _db.transaction(() async {
@@ -118,6 +296,7 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
         ..['messageIds'] = <String>[]
         ..['versionSelections'] = <String, int>{}
         ..['selectedRevisions'] = await _syncSelectedRevisions(id)
+        ..['contextOperations'] = await _syncContextOperations(id)
         ..['extras'] = <String, dynamic>{};
       return SyncRecord(
         kind: kind,
@@ -275,6 +454,7 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
     List<SyncRecord> records,
     String device, {
     int? cursor,
+    bool authoritative = false,
   }) => _db.transaction(() async {
     await setSyncState('applying', '1');
     final affected = <String>{};
@@ -295,7 +475,13 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
     try {
       for (final remote in sorted) {
         final local = await _syncLocalRecord(remote.kind, remote.id, device);
-        if (local != null &&
+        if (authoritative &&
+            local != null &&
+            remote.serverSeq <= local.serverSeq) {
+          continue;
+        }
+        if (!authoritative &&
+            local != null &&
             !remote.newerThan(local) &&
             !(remote.deleted &&
                 remote.kind == 'conversation' &&
@@ -303,15 +489,16 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
           continue;
         }
         if (remote.kind == 'conversation') {
-          if (await (_db.select(_db.messageRows)
-                    ..where(
-                      (r) =>
-                          r.conversationId.equals(remote.id) &
-                          r.isStreaming.equals(true),
-                    )
-                    ..limit(1))
-                  .getSingleOrNull() !=
-              null) {
+          if (!authoritative &&
+              await (_db.select(_db.messageRows)
+                        ..where(
+                          (r) =>
+                              r.conversationId.equals(remote.id) &
+                              r.isStreaming.equals(true),
+                        )
+                        ..limit(1))
+                      .getSingleOrNull() !=
+                  null) {
             throw StateError('sync_streaming_busy');
           }
           final old = await getConversation(remote.id);
@@ -324,8 +511,14 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
             await (_db.delete(
               _db.conversationRows,
             )..where((r) => r.id.equals(remote.id))).go();
+            await (_db.delete(_db.extensionEntityRows)..where(
+                  (r) =>
+                      r.kind.equals(ContextOperation.entityKind) &
+                      r.id.equals(remote.id),
+                ))
+                .go();
           } else {
-            if (local?.deleted == true) continue;
+            if (!authoritative && local?.deleted == true) continue;
             final payload = remote.payload!;
             if (payload['id'] != remote.id) {
               throw const FormatException('invalid_sync_payload');
@@ -347,7 +540,8 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
                       )
                       ..limit(1))
                     .getSingleOrNull();
-            if (old != null &&
+            if (!authoritative &&
+                old != null &&
                 local != null &&
                 local.originDevice == device &&
                 (pending != null ||
@@ -389,18 +583,40 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
                         remote.updatedAt,
                       ),
                       messageIds: [],
-                      extras: old?.extras ?? {},
+                      extras: authoritative
+                          ? {
+                              ...ToolPermissionMode.withoutGrant(model.extras),
+                              for (final entry
+                                  in (old?.extras ?? <String, dynamic>{})
+                                      .entries)
+                                if (entry.key.startsWith('workspace.') ||
+                                    entry.key == ToolPermissionMode.extrasKey)
+                                  entry.key: entry.value,
+                            }
+                          : old?.extras ?? {},
                     ),
                   ),
                 );
             await _replaceMcpServers(model.id, model.mcpServerIds);
+            if (payload.containsKey('contextOperations')) {
+              final operations = payload['contextOperations'];
+              if (operations is! List || operations.any((op) => op is! Map)) {
+                throw const FormatException('invalid_sync_context');
+              }
+              await _writeContextOperations(model.id, [
+                for (final op in operations)
+                  ContextOperation.fromJson(
+                    Map<String, dynamic>.from(op as Map),
+                  ),
+              ]);
+            }
           }
           affected.add(remote.id);
         } else {
           final oldRow = await (_db.select(
             _db.messageRows,
           )..where((r) => r.id.equals(remote.id))).getSingleOrNull();
-          if (oldRow?.isStreaming == true) {
+          if (!authoritative && oldRow?.isStreaming == true) {
             throw StateError('sync_streaming_busy');
           }
           if (remote.deleted) {
@@ -410,7 +626,8 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
             )..where((r) => r.id.equals(remote.id))).go();
           } else {
             final payload = remote.payload!;
-            if (payload['id'] != remote.id || payload['isStreaming'] != false) {
+            if (payload['id'] != remote.id ||
+                (!authoritative && payload['isStreaming'] != false)) {
               throw const FormatException('invalid_sync_payload');
             }
             final message = ChatMessage.fromJson(payload);
@@ -449,7 +666,7 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
                 )
                 .getSingle();
             var parts = message.parts;
-            if (oldRow != null) {
+            if (!authoritative && oldRow != null) {
               final oldMessage = await _messageFromRowWithParts(oldRow);
               final attachments = oldMessage.parts
                   .where((p) => p is ImagePart || p is FilePart)
@@ -478,10 +695,63 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
                       DateTime.fromMicrosecondsSinceEpoch(remote.updatedAt),
                     ),
                     senderId: Value(payload['senderId'] as String?),
-                    extrasJson: Value(oldRow?.extrasJson ?? '{}'),
+                    extrasJson: Value(
+                      authoritative
+                          ? _encodeTokenExtras(
+                              oldRow?.extrasJson ?? '{}',
+                              reasoningTokens: message.reasoningTokens,
+                              cacheWriteTokens: message.cacheWriteTokens,
+                              finishUsage: message.finishUsage,
+                              firstTokenMs: message.firstTokenMs,
+                              quotes: message.quotes,
+                            )
+                          : oldRow?.extrasJson ?? '{}',
+                    ),
                   ),
                 );
             await _replaceMessageParts(staged);
+            if (authoritative) {
+              final artifacts = payload['providerArtifacts'];
+              if (artifacts != null &&
+                  (artifacts is! Map ||
+                      artifacts.keys.any((k) => k is! String) ||
+                      artifacts.values.any((v) => v is! String))) {
+                throw const FormatException('invalid_provider_artifacts');
+              }
+              await (_db.delete(
+                _db.providerArtifactRows,
+              )..where((r) => r.revisionId.equals(message.id))).go();
+              if (artifacts is Map) {
+                for (final entry in artifacts.entries) {
+                  await _upsertProviderArtifact(
+                    message.id,
+                    entry.key as String,
+                    entry.value as String,
+                  );
+                }
+              }
+              final prompt = payload['prompt'];
+              if (prompt != null) {
+                if (prompt is! Map ||
+                    prompt['payload'] is! String ||
+                    prompt['carriesMemorySnapshot'] is! bool) {
+                  throw const FormatException('invalid_message_prompt');
+                }
+                await _db
+                    .into(_db.messagePromptRows)
+                    .insertOnConflictUpdate(
+                      MessagePromptRowsCompanion.insert(
+                        revisionId: message.id,
+                        conversationId: message.conversationId,
+                        payload: prompt['payload'] as String,
+                        carriesMemorySnapshot: Value(
+                          prompt['carriesMemorySnapshot'] as bool,
+                        ),
+                        createdAt: message.timestamp,
+                      ),
+                    );
+              }
+            }
             affected.add(message.conversationId);
           }
         }
@@ -502,7 +772,10 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
           'record:${remote.kind}:${remote.id}',
           jsonEncode({
             ...remote.toJson(),
-            'payload': remote.deleted ? null : <String, dynamic>{},
+            'serverSeq': remote.serverSeq,
+            'payload': remote.deleted
+                ? null
+                : {'messageOrder': remote.payload?['messageOrder']},
           }),
         );
         await (_db.delete(_db.syncChangeLogRows)..where(
@@ -514,7 +787,7 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
         if (selections.containsKey(id)) {
           await setSyncState('selection:$id', jsonEncode(selections[id]));
         }
-        await _syncReorder(id);
+        await _syncReorder(id, authoritative: authoritative);
       }
       if (cursor != null) await setSyncState('cursor', cursor.toString());
     } finally {
@@ -522,7 +795,10 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
     }
   });
 
-  Future<void> _syncReorder(String conversation) async {
+  Future<void> _syncReorder(
+    String conversation, {
+    bool authoritative = false,
+  }) async {
     await MessageTimelineIndex.install(_db);
     final rows =
         await (_db.select(_db.messageRows)
@@ -533,6 +809,22 @@ extension ChatDatabaseSync on ChatDatabaseRepository {
               ]))
             .get();
     if (rows.isEmpty) return;
+    if (authoritative) {
+      final orders = <String, int>{};
+      for (final row in rows) {
+        final stamp = await syncState('record:message:${row.id}');
+        final order = stamp == null
+            ? null
+            : ((jsonDecode(stamp) as Map)['payload'] as Map?)?['messageOrder'];
+        if (order is int) orders[row.id] = order;
+      }
+      rows.sort((a, b) {
+        final compared = (orders[a.id] ?? a.messageOrder).compareTo(
+          orders[b.id] ?? b.messageOrder,
+        );
+        return compared != 0 ? compared : a.id.compareTo(b.id);
+      });
+    }
     final offset =
         rows.map((r) => r.messageOrder).reduce((a, b) => a > b ? a : b) + 1;
     await _db.customStatement(

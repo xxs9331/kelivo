@@ -57,7 +57,7 @@ class ScheduledTasks(private val app: KelivoApplication) {
                         "list" -> result.success(snapshot())
                         "ready" -> {
                             ready = true
-                            rescheduleAll()
+                            rescheduleAll(recoverToday = true)
                             result.success(null)
                             dispatchPending()
                         }
@@ -168,9 +168,19 @@ class ScheduledTasks(private val app: KelivoApplication) {
         alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pendingIntent(id, next))
         task.put("nextRunAt", next)
     }
-    fun rescheduleAll() {
+    fun rescheduleAll(recoverToday: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val midnight = LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
         tasks().forEach { task ->
-            try { arm(task); persist(task) }
+            try {
+                val due = task.optLong("nextRunAt", 0L)
+                if (recoverToday && task.optBoolean("enabled") && permitted() && due in midnight..now) {
+                    fire(task.getString("id"), due)
+                } else {
+                    arm(task)
+                    persist(task)
+                }
+            }
             catch (error: RuntimeException) { app.backgroundRuntime.recordError("schedule_failed: ${error.message}") }
         }
         changed()

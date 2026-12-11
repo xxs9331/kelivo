@@ -1,7 +1,20 @@
+import '../api/request_image_context.dart';
+import '../../../features/chat/utils/thinking_tag_parser.dart';
+import '../../../features/intelligent_ui/host/ui_source_map.dart';
+import '../../models/compression_config.dart';
+import '../../models/image_context.dart';
+import '../../utils/chat_image_result.dart';
+import '../../models/quote_ref.dart';
+import '../../../features/intelligent_ui/host/ui_context_submission.dart';
+import '../../../features/intelligent_ui/models/ui_context_attachment.dart';
+import 'package:Kelivo/core/models/tool_permission_mode.dart';
 import '../../models/composer_draft.dart';
+import '../../../features/intelligent_ui/storage/ui_state_transfer.dart';
+import '../../../features/intelligent_ui/runtime/ui_surface_state.dart';
 import '../../database/composer_draft_store.dart';
 import '../../models/conversation_prompt_settings.dart';
 import '../world_book_activation.dart';
+import '../sync/server_chat_store.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -21,6 +34,12 @@ import '../backup/backup_isolate_runner.dart';
 import '../backup/backup_task_progress.dart';
 import '../../database/generation_run.dart';
 import '../../models/chat_message.dart';
+import '../../models/context_operation.dart';
+import '../../models/compress_context_options.dart';
+import 'context_compression_service.dart';
+import '../memory/memory_block_builder.dart';
+import '../logging/log_payload_elider.dart';
+import '../../../utils/mcp_structured_image.dart';
 import '../api/providers/claude/claude_container.dart';
 import '../api/providers/claude/claude_history.dart';
 import '../api/providers/claude/claude_thinking_recovery.dart';
@@ -28,9 +47,17 @@ import '../api/providers/google_gemini.dart';
 import '../api/providers/openai/responses_history.dart';
 import '../../models/message_part.dart';
 import '../../models/conversation.dart';
+import '../../models/conversation_mcp_settings.dart';
 import '../../models/workspace_binding.dart';
 import '../../../utils/sandbox_path_resolver.dart';
 import '../../../utils/app_directories.dart';
+import '../mcp/mcp_image_snapshot.dart';
+import '../storage/storage_image_usage.dart';
+import '../storage/attachment_file_lock.dart';
+
+part 'chat_context_operations.dart';
+part 'chat_image_context.dart';
+part 'chat_compression_settings.dart';
 
 final class LoadedTimelineSlot {
   const LoadedTimelineSlot({required this.identity, required this.message});
@@ -66,6 +93,8 @@ final class LoadedTimelinePage {
 }
 
 typedef AssetContentHash = Future<String> Function(File file);
+typedef GenUiSnapshotReader =
+    Iterable<UiSurfaceSnapshot> Function(List<ChatMessage> messages);
 
 class ChatService extends ChangeNotifier {
   ChatService({
@@ -104,8 +133,81 @@ class ChatService extends ChangeNotifier {
   Future<void>? _postStartupAssetMaintenanceFuture;
   String? _currentConversationId;
   final Map<String, List<ChatMessage>> _messagesCache = {};
+  final _genUiSnapshotReaders = <GenUiSnapshotReader>{};
+
+  void Function() registerGenUiSnapshotReader(GenUiSnapshotReader reader) {
+    _genUiSnapshotReaders.add(reader);
+    return () => _genUiSnapshotReaders.remove(reader);
+  }
+
+  /// Freeze accepted values synchronously for explicit copy/speech actions.
+  /// Owners register for their lifetime; leaving a viewport does not discard
+  /// state and unrelated conversations are never used as an implicit source.
+  List<UiSurfaceSnapshot> captureGenUiSnapshots(List<ChatMessage> messages) => [
+    for (final reader in List.of(_genUiSnapshotReaders)) ...reader(messages),
+  ];
+
+  Future<Map<String, UiRevisionTransfer>> _captureGenUiCopies(
+    List<ChatMessage> messages,
+  ) async {
+    final temporary = <String, ChatMessage>{};
+    for (final message in messages) {
+      if (!_temporaryConversationIds.contains(message.conversationId)) continue;
+      final cached = _messagesCache[message.conversationId]
+          ?.where((m) => m.id == message.id)
+          .firstOrNull;
+      if (cached != null) temporary[cached.id] = cached;
+    }
+    final snapshots = [
+      for (final reader in List.of(_genUiSnapshotReaders))
+        ...reader(temporary.values.toList()),
+    ];
+    final frozen = {
+      for (final message in temporary.values)
+        message.id: UiRevisionTransfer.temporary(message, snapshots),
+    };
+    final copies = await _repo.captureGenUiTransfer(messages.map((m) => m.id));
+    copies.addAll(frozen);
+    return copies;
+  }
+
   final Map<String, Conversation> _conversationsCache = {};
+  final Set<String> _unpublishedForks = {};
+  final Map<String, List<ContextOperation>> _contextOperations = {};
+  final Map<String, int> _contextStartIndices = {};
+  final Map<String, int> _contextStateVersions = {};
+  ContextCompressionService? _contextCompression;
+  ContextCompressionService get contextCompression {
+    _contextCompression ??= ContextCompressionService(this)
+      ..addListener(notifyListeners);
+    return _contextCompression!;
+  }
+
   final Map<String, Conversation> _draftConversations = {};
+
+  // Message writes publish a captured conversation after awaiting the writer.
+  // Order MCP edits with that publication so an older snapshot cannot undo them.
+  final Map<String, Future<void>> _conversationPublications = {};
+
+  Future<T> _serializeConversationPublication<T>(
+    String conversationId,
+    Future<T> Function() action,
+  ) {
+    final previous =
+        _conversationPublications[conversationId] ?? Future<void>.value();
+    final result = previous.then((_) => action());
+    late final Future<void> tail;
+    tail = result
+        .then<void>((_) {}, onError: (Object _, StackTrace __) {})
+        .whenComplete(() {
+          if (identical(_conversationPublications[conversationId], tail)) {
+            _conversationPublications.remove(conversationId);
+          }
+        });
+    _conversationPublications[conversationId] = tail;
+    return result;
+  }
+
   final Set<String> _temporaryConversationIds = <String>{};
   // Evicting these ids could reopen persistence races with background work.
   final Set<String> _discardedTemporaryConversationIds = <String>{};
@@ -196,7 +298,7 @@ class ChatService extends ChangeNotifier {
     if (extras == null || extras.isEmpty) {
       return const <String, dynamic>{};
     }
-    return Map<String, dynamic>.from(extras);
+    return ToolPermissionMode.withoutGrant(extras);
   }
 
   Future<void> _copyConversationSettingsFrom(
@@ -209,7 +311,6 @@ class ChatService extends ChangeNotifier {
         WorkspaceBinding(
           workspaceId: source.workspaceId,
           cwd: source.cwd,
-          allowAll: source.allowAll,
         ).applyTo({
           if (sourceExtras.containsKey(WorldBookActivation.extrasKey))
             WorldBookActivation.extrasKey:
@@ -240,6 +341,9 @@ class ChatService extends ChangeNotifier {
   int _statisticsRevision = 0;
   int get statisticsRevision => _statisticsRevision;
 
+  int _syncRevision = 0;
+  int get syncRevision => _syncRevision;
+
   // Bumped only when sidebar list semantics change (conversation add/remove,
   // rename, pin, ordering via updatedAt, assistant/MCP association). Message
   // content and streaming updates must not bump it.
@@ -251,6 +355,12 @@ class ChatService extends ChangeNotifier {
 
   void _bumpConversationListRevision() {
     _conversationListRevision++;
+  }
+
+  void _notifyContextChanged(String id) {
+    _bumpContextRevision(id);
+    _contextStateVersions[id] = contextRevision(id);
+    notifyListeners();
   }
 
   final Map<String, int> _contextRevisions = {};
@@ -265,6 +375,9 @@ class ChatService extends ChangeNotifier {
       () => ValueNotifier<int>(contextRevision(conversationId)),
     );
   }
+
+  final _temporaryCompressionSettings = <String, Map<String, dynamic>>{};
+  final _temporaryImageSettings = <String, ImageContextSettings>{};
 
   void _bumpContextRevision(String conversationId) {
     if (_initialized && !_temporaryConversationIds.contains(conversationId)) {
@@ -281,6 +394,9 @@ class ChatService extends ChangeNotifier {
   }
 
   void _forgetContextRevision(String conversationId) {
+    _contextOperations.remove(conversationId);
+    _contextStartIndices.remove(conversationId);
+    _contextStateVersions.remove(conversationId);
     _contextRevisions.remove(conversationId);
     final notifier = _contextRevisionNotifiers.remove(conversationId);
     notifier?.dispose();
@@ -317,6 +433,23 @@ class ChatService extends ChangeNotifier {
     });
   }
 
+  Future<T> runScheduledTask<T>(
+    Future<T> Function() action, {
+    required bool newConversation,
+    required bool Function() cancelled,
+  }) async {
+    await init();
+    final authority = chatRepositoryOrNull?.writeAuthority;
+    if (authority is ServerChatStore) {
+      return authority.runScheduled(
+        action,
+        newConversation: newConversation,
+        cancelled: cancelled,
+      );
+    }
+    return action();
+  }
+
   Future<void> _initialize() async {
     final appDataDir = await AppDirectories.getAppDataDirectory();
     if (!await appDataDir.exists()) {
@@ -334,32 +467,35 @@ class ChatService extends ChangeNotifier {
       _repo = existingRepository;
     }
     try {
-      // Versioned and transactional: normal launches return before scanning rows.
-      await _migrateSandboxPaths();
+      // Server migration snapshots this initialized service; startup cache repairs must not wait for it.
+      await runZoned(() async {
+        await _migrateSandboxPaths();
+        await _resetStaleStreamingFlags();
+      }, zoneValues: {_repo: true});
       await _loadConversationsCache();
-
-      // Reset any stale isStreaming flags left over from a previous app crash or
-      // force-quit. After a fresh launch no message can be actively streaming.
-      await _resetStaleStreamingFlags();
 
       await _repo.composerDrafts.initialize();
       _repo.composerDrafts.addListener(notifyListeners);
       _initialized = true;
+      await contextCompression.restore();
       notifyListeners();
       late final Future<void> postStartupMaintenance;
-      postStartupMaintenance = _runAssetReferenceMaintenance(appDataDir)
-          .then((_) => runAssetMaintenance())
-          .catchError((Object error) {
-            debugPrint('Post-startup asset maintenance failed: $error');
-          })
-          .whenComplete(() {
-            if (identical(
-              _postStartupAssetMaintenanceFuture,
-              postStartupMaintenance,
-            )) {
-              _postStartupAssetMaintenanceFuture = null;
-            }
-          });
+      postStartupMaintenance =
+          _runAssetReferenceMaintenance(
+                await AppDirectories.getContentDirectory(),
+              )
+              .then((_) => runAssetMaintenance())
+              .catchError((Object error) {
+                debugPrint('Post-startup asset maintenance failed: $error');
+              })
+              .whenComplete(() {
+                if (identical(
+                  _postStartupAssetMaintenanceFuture,
+                  postStartupMaintenance,
+                )) {
+                  _postStartupAssetMaintenanceFuture = null;
+                }
+              });
       _postStartupAssetMaintenanceFuture = postStartupMaintenance;
       unawaited(postStartupMaintenance);
     } catch (_) {
@@ -380,6 +516,7 @@ class ChatService extends ChangeNotifier {
     }
     if (!_initialized) return;
     final postStartupMaintenance = _postStartupAssetMaintenanceFuture;
+    await _contextCompression?.cancelAll(interrupted: true);
     if (postStartupMaintenance != null) {
       try {
         await postStartupMaintenance;
@@ -392,6 +529,7 @@ class ChatService extends ChangeNotifier {
       } catch (_) {}
     }
     await _repo.composerDrafts.flush();
+    await _repo.genUiStates.flush();
     _repo.composerDrafts.removeListener(notifyListeners);
     _initialized = false;
     for (final id in List<String>.of(_contextRevisionNotifiers.keys)) {
@@ -405,6 +543,8 @@ class ChatService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _contextCompression?.removeListener(notifyListeners);
+    _contextCompression?.dispose();
     // A final save can still finish (or report a storage error) after this
     // notifier has been disposed. Detach before the asynchronous close.
     if (_initialized) _repo.composerDrafts.removeListener(notifyListeners);
@@ -440,10 +580,14 @@ class ChatService extends ChangeNotifier {
       _currentConversationId = null;
     }
     _statisticsRevision++;
+    _syncRevision++;
     notifyListeners();
   }
 
   Future<void> _loadConversationsCache() async {
+    _contextOperations.clear();
+    _contextStartIndices.clear();
+    _contextStateVersions.clear();
     final conversations = await _repo.getAllConversationSummaries();
     _toolEventsCache.clear();
     _providerArtifactsCache.clear();
@@ -510,6 +654,7 @@ class ChatService extends ChangeNotifier {
     String conversationId,
   ) async {
     if (!_initialized) return const <ChatMessage>[];
+    await loadContextOperations(conversationId);
     if (_temporaryConversationIds.contains(conversationId)) {
       return List<ChatMessage>.of(
         _messagesCache[conversationId] ?? const <ChatMessage>[],
@@ -546,6 +691,7 @@ class ChatService extends ChangeNotifier {
     int limit = 40,
   }) async {
     if (!_initialized || limit <= 0) return null;
+    await loadContextOperations(conversationId);
     if (_temporaryConversationIds.contains(conversationId)) {
       return _loadTemporaryTimelinePage(
         conversationId,
@@ -555,6 +701,16 @@ class ChatService extends ChangeNotifier {
         fromStart: fromStart,
         limit: limit,
       );
+    }
+    if (beforeRevisionId == null &&
+        afterRevisionId == null &&
+        aroundRevisionId == null &&
+        !fromStart) {
+      try {
+        await _repo.writeAuthority?.refresh();
+      } catch (_) {
+        /* Cached history remains readable offline. */
+      }
     }
     // A cold prefetch must also know whether its bounded cache is complete.
     // The maintained index resolves this once without scanning message rows.
@@ -923,7 +1079,7 @@ class ChatService extends ChangeNotifier {
   }
 
   int getContextStartIndex(String conversationId) =>
-      _conversationsCache[conversationId]?.truncateIndex ?? -1;
+      _contextStartIndices[conversationId] ?? -1;
 
   Future<void> _cacheMessageArtifacts(Iterable<ChatMessage> messages) async {
     final ids = messages.map((message) => message.id).toSet();
@@ -1066,7 +1222,9 @@ class ChatService extends ChangeNotifier {
         _sortedConversationsCacheRevision == _conversationListRevision) {
       return List<Conversation>.of(cached);
     }
-    final conversations = _conversationsCache.values.toList();
+    final conversations = _conversationsCache.values
+        .where((conversation) => !_unpublishedForks.contains(conversation.id))
+        .toList();
     conversations.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
     _sortedConversationsCache = conversations;
     _sortedConversationsCacheRevision = _conversationListRevision;
@@ -1087,10 +1245,8 @@ class ChatService extends ChangeNotifier {
   }
 
   Conversation? getCompleteConversation(String id) {
-    if (!_initialized) return null;
-    final draft = _draftConversations[id];
-    if (draft != null) return draft;
-    return _conversationsCache[id];
+    if (_unpublishedForks.contains(id)) return null;
+    return getConversation(id);
   }
 
   Conversation? _conversationForMessages(String conversationId) {
@@ -1248,14 +1404,18 @@ class ChatService extends ChangeNotifier {
     String? assistantId,
   }) async {
     if (!_initialized) return const <ConversationSearchMatch>[];
-    return _repo.searchConversationMatches(
+    final matches = await _repo.searchConversationMatches(
       tokens: tokens,
       limit: limit,
       includeAllRevisions: includeAllRevisions,
       conversationId: conversationId,
       excludeConversationId: excludeConversationId,
       assistantId: assistantId,
+      excludedConversationIds: Set<String>.of(_unpublishedForks),
     );
+    return matches
+        .where((match) => !_unpublishedForks.contains(match.conversationId))
+        .toList();
   }
 
   Future<ChatStatsAggregate> loadStatsAggregate({
@@ -1312,7 +1472,14 @@ class ChatService extends ChangeNotifier {
     final truncateIndex = getContextStartIndex(conversationId);
 
     final List<ChatMessage> source;
-    if (isConversationFullyCached(conversationId)) {
+    final operations = await loadContextOperations(conversationId);
+    if (operations.any((op) => !op.revoked)) {
+      final effective = await loadSelectedContextMessages(
+        conversationId,
+        limit: 64,
+      );
+      source = _titleSourceTailWindow(effective, 0);
+    } else if (isConversationFullyCached(conversationId)) {
       final selected = _collapseTitleVersions(
         _messagesCache[conversationId]!,
         getVersionSelections(conversationId),
@@ -1499,7 +1666,20 @@ class ChatService extends ChangeNotifier {
 
   Future<List<ChatMessage>> loadSelectedContextMessages(
     String conversationId, {
-    required int truncateIndex,
+    required int limit,
+    String? throughRevisionId,
+    bool includeFollowingAssistant = false,
+  }) => loadEffectiveContextMessages(
+    conversationId,
+    limit: limit,
+    throughRevisionId: throughRevisionId,
+    includeFollowingAssistant: includeFollowingAssistant,
+  );
+
+  /// Selected original messages for history-based bookkeeping such as world-book
+  /// timers. Model requests must use loadSelectedContextMessages instead.
+  Future<List<ChatMessage>> loadRawSelectedContextMessages(
+    String conversationId, {
     required int limit,
     String? throughRevisionId,
     bool includeFollowingAssistant = false,
@@ -1544,16 +1724,11 @@ class ChatService extends ChangeNotifier {
           if (assistant >= 0) end = assistant + 1;
         }
       }
-      final start = truncateIndex >= 0 && truncateIndex <= end
-          ? truncateIndex
-          : 0;
-      final available = end - start;
-      final boundedStart = start + (available - limit).clamp(0, available);
+      final boundedStart = (end - limit).clamp(0, end);
       return selected.sublist(boundedStart, end);
     }
     final messages = await _repo.getSelectedContextMessages(
       conversationId,
-      truncateIndex: truncateIndex,
       limit: limit,
       throughRevisionId: throughRevisionId,
       includeFollowingAssistant: includeFollowingAssistant,
@@ -1583,9 +1758,8 @@ class ChatService extends ChangeNotifier {
   ) async {
     if (_temporaryConversationIds.contains(conversationId) ||
         _draftConversations.containsKey(conversationId)) {
-      return loadSelectedContextMessages(
+      return loadRawSelectedContextMessages(
         conversationId,
-        truncateIndex: -1,
         limit: _messagesCache[conversationId]?.length ?? 0,
       );
     }
@@ -1677,6 +1851,11 @@ class ChatService extends ChangeNotifier {
       );
     }
     return hits;
+  }
+
+  Future<bool> messageExists(String id) async {
+    if (_cachedTemporaryMessage(id) != null) return true;
+    return _repo.messageExists(id);
   }
 
   Future<List<ChatMessage>> loadMessagesByIds(List<String> ids) async {
@@ -1877,6 +2056,8 @@ class ChatService extends ChangeNotifier {
       _draftConversations[conversation.id] = conversation;
       return;
     }
+    await loadContextOperations(conversation.id);
+    conversation.truncateIndex = -1;
     await _repo.putConversation(conversation);
     _conversationsCache[conversation.id] = conversation;
   }
@@ -1939,6 +2120,10 @@ class ChatService extends ChangeNotifier {
 
   void _discardTemporaryConversation(String? id) {
     if (id == null || !_temporaryConversationIds.remove(id)) return;
+    _temporaryImageSettings.remove(id);
+    _temporaryCompressionSettings.remove(id);
+    _contextCompression?.forget(id);
+    _forgetContextRevision(id);
     _rememberDiscardedTemporaryConversation(id);
     unawaited(
       _repo.composerDrafts.removePrivateDirectory(id).catchError((Object _) {}),
@@ -1956,7 +2141,10 @@ class ChatService extends ChangeNotifier {
   }
 
   Future<void> deleteConversation(String id) async {
+    _temporaryImageSettings.remove(id);
+    _temporaryCompressionSettings.remove(id);
     if (!_initialized) return;
+    _contextCompression?.forget(id);
 
     final deleted =
         await _deleteDraftConversation(id) ||
@@ -1971,6 +2159,7 @@ class ChatService extends ChangeNotifier {
 
   Future<Conversation?> duplicateConversation(String id) async {
     if (!_initialized) await init();
+    await loadContextOperations(id);
     final duplicate = await _repo.duplicateConversation(id);
     if (duplicate == null) return null;
 
@@ -2096,10 +2285,10 @@ class ChatService extends ChangeNotifier {
     return count;
   }
 
-  List<({String path, String kind})> _extractLocalAttachmentsFromMessage(
-    ChatMessage message,
-  ) {
+  Future<List<({String path, String kind})>>
+  _extractLocalAttachmentsFromMessage(ChatMessage message) async {
     final fromParts = <String, ({String path, String kind})>{};
+    final previews = <String>{};
     for (final part in message.parts) {
       if (part is ImagePart) {
         // Unavailable placeholders stay in history for UI but must not enter
@@ -2121,6 +2310,27 @@ class ChatService extends ChangeNotifier {
         final fixed = SandboxPathResolver.resolveForIo(uri);
         if (fixed == null) continue;
         fromParts['file:$fixed'] = (path: fixed, kind: 'file');
+      } else if (part is ToolCallPart) {
+        final uri = part.browserPreviewImage;
+        if (uri != null && previews.add(uri)) {
+          final file = await McpImageSnapshot.localFile(uri);
+          if (file != null) {
+            // Keep the sandbox spelling after validating its real destination;
+            // macOS /var can resolve to /private/var outside the lexical root.
+            final path = SandboxPathResolver.resolveForIo(uri)!;
+            fromParts['image:$path'] = (path: path, kind: 'image');
+          }
+        }
+        for (final asset in chatImageAssetsFromPart(part)) {
+          if (!asset.directAsset &&
+              await McpImageSnapshot.localFile(asset.uri) == null) {
+            continue;
+          }
+          final path = SandboxPathResolver.resolveForIo(asset.uri);
+          if (path != null) {
+            fromParts['image:$path'] = (path: path, kind: 'image');
+          }
+        }
       }
     }
     return List.unmodifiable(fromParts.values);
@@ -2149,6 +2359,9 @@ class ChatService extends ChangeNotifier {
     (part) =>
         part is ImagePart ||
         part is FilePart ||
+        (part is ToolCallPart &&
+            (part.browserPreviewImage != null ||
+                chatImageAssetsFromPart(part).isNotEmpty)) ||
         (part is MalformedPart && part.isAttachmentKind),
   );
 
@@ -2198,7 +2411,7 @@ class ChatService extends ChangeNotifier {
   Future<void> runAssetReferenceMaintenance() async {
     if (!_initialized) await init();
     return _runAssetReferenceMaintenance(
-      await AppDirectories.getAppDataDirectory(),
+      await AppDirectories.getContentDirectory(),
     );
   }
 
@@ -2229,13 +2442,15 @@ class ChatService extends ChangeNotifier {
       await _repo.markMessageAssetReferencesDirty(message.id);
       return false;
     }
-    final appDataDir = await AppDirectories.getAppDataDirectory();
+    final appDataDir = await AppDirectories.getContentDirectory();
     final allowedRoots = [
       p.normalize(p.join(appDataDir.absolute.path, 'upload')),
       p.normalize(p.join(appDataDir.absolute.path, 'images')),
     ];
     final registrations = <MessageAssetRegistration>[];
-    for (final attachment in _extractLocalAttachmentsFromMessage(message)) {
+    for (final attachment in await _extractLocalAttachmentsFromMessage(
+      message,
+    )) {
       final normalizedPath = p.normalize(File(attachment.path).absolute.path);
       if (!allowedRoots.any((root) => p.isWithin(root, normalizedPath))) {
         continue;
@@ -2283,6 +2498,15 @@ class ChatService extends ChangeNotifier {
     }
   }
 
+  Future<void> _synchronizePersistedMessageAssetsBestEffort(String id) async {
+    try {
+      final message = await _repo.getMessage(id);
+      if (message != null) await _synchronizeMessageAssets(message);
+    } catch (error) {
+      debugPrint('Message asset synchronization failed: $error');
+    }
+  }
+
   Future<void> _migrateSandboxPaths() async {
     if (SandboxPathResolver.docsDir == null) {
       await SandboxPathResolver.init();
@@ -2313,14 +2537,26 @@ class ChatService extends ChangeNotifier {
     await _repo.resetStaleStreamingState();
   }
 
-  Future<void> runAssetMaintenance({DateTime? now}) async {
+  Future<void> runAssetMaintenance({DateTime? now}) =>
+      AttachmentFileLock.synchronized(() => _runAssetMaintenance(now: now));
+
+  Future<void> _runAssetMaintenance({DateTime? now}) async {
     final effectiveNow = (now ?? DateTime.now()).toUtc();
     try {
+      final authority = _repo.writeAuthority;
+      // Keep unsynchronized files until their history has been backed up/imported.
+      if (authority is ServerChatStore &&
+          authority.active() &&
+          await _repo.syncState('serverChatReady') != authority.serverId()) {
+        return;
+      }
       await _repo.scheduleUnreferencedAssetGc(
         notBefore: effectiveNow.add(_assetGcDelay),
       );
       final candidates = await _repo.claimAssetGc(now: effectiveNow);
-      final appDataDir = await AppDirectories.getAppDataDirectory();
+      if (candidates.isEmpty) return;
+      final imageUsage = await StorageImageUsage.load(includeMessages: false);
+      final appDataDir = await AppDirectories.getContentDirectory();
       final allowedRoots = [
         p.normalize(p.join(appDataDir.absolute.path, 'upload')),
         p.normalize(p.join(appDataDir.absolute.path, 'images')),
@@ -2332,6 +2568,7 @@ class ChatService extends ChangeNotifier {
         ].whereType<String>();
         final regularFiles = <File>[];
         var safe = true;
+        var appearanceInUse = false;
         for (final candidatePath in paths) {
           final resolved = SandboxPathResolver.resolveForIo(candidatePath);
           if (resolved == null) {
@@ -2339,6 +2576,11 @@ class ChatService extends ChangeNotifier {
             break;
           }
           final normalized = p.normalize(File(resolved).absolute.path);
+          if (imageUsage.isInUse(normalized)) {
+            appearanceInUse = true;
+            safe = false;
+            break;
+          }
           if (!allowedRoots.any((root) => p.isWithin(root, normalized))) {
             safe = false;
             break;
@@ -2348,11 +2590,28 @@ class ChatService extends ChangeNotifier {
             followLinks: false,
           );
           if (type == FileSystemEntityType.file) {
+            if (imageUsage.isInUse(
+              await File(normalized).resolveSymbolicLinks(),
+            )) {
+              appearanceInUse = true;
+              safe = false;
+              break;
+            }
+            if (await _recentlyReusedPreview(File(normalized), effectiveNow)) {
+              safe = false;
+              break;
+            }
             regularFiles.add(File(normalized));
           } else if (type != FileSystemEntityType.notFound) {
             safe = false;
             break;
           }
+        }
+        if (appearanceInUse) {
+          await _repo.deferAssetGc(
+            candidate,
+            notBefore: effectiveNow.add(const Duration(hours: 6)),
+          );
         }
         if (!safe) continue;
         if (!await _repo.isAssetGcClaimStillValid(candidate)) continue;
@@ -2369,6 +2628,19 @@ class ChatService extends ChangeNotifier {
             }
             await file.rename(quarantine.path);
             quarantined.add((original: file, quarantine: quarantine));
+          }
+          if (!safe) continue;
+          // Recheck after rename: a tool may have reused the original between
+          // the first stat and isolation. In that case finally restores it.
+          for (final moved in quarantined) {
+            if (await _recentlyReusedPreview(
+              moved.quarantine,
+              effectiveNow,
+              originalPath: moved.original.path,
+            )) {
+              safe = false;
+              break;
+            }
           }
           if (!safe) continue;
           final completed = await _repo.completeAssetGc(
@@ -2394,6 +2666,14 @@ class ChatService extends ChangeNotifier {
       debugPrint('Asset maintenance failed: $error');
     }
   }
+
+  Future<bool> _recentlyReusedPreview(
+    File file,
+    DateTime now, {
+    String? originalPath,
+  }) async =>
+      McpImageSnapshot.isDeduplicatedFile(originalPath ?? file.path) &&
+      (await file.lastModified()).toUtc().isAfter(now.subtract(_assetGcDelay));
 
   Future<void> _cleanupOrphanUploads() => runAssetMaintenance();
 
@@ -2468,6 +2748,7 @@ class ChatService extends ChangeNotifier {
     );
 
     if (overwrite) {
+      await _contextCompression?.cancelAll();
       await _repo.composerDrafts.overwrite(() async {
         await commit();
         await _resetAfterOverwriteRestore();
@@ -2489,6 +2770,7 @@ class ChatService extends ChangeNotifier {
     required Map<String, String> geminiSignaturesByMessageId,
   }) async {
     if (!_initialized) await init();
+    await _contextCompression?.cancelAll();
 
     final nextOrderByConversation = <String, int>{};
     final orderedMessages = <({ChatMessage message, int messageOrder})>[];
@@ -2513,6 +2795,11 @@ class ChatService extends ChangeNotifier {
     });
   }
 
+  /// Snapshot scheduling can inspect change fingerprints before it builds an
+  /// archive, so pending UI writes must be observable at both entry points.
+  Future<void> flushAcceptedUiState() =>
+      chatRepositoryOrNull?.genUiStates.flush() ?? Future<void>.value();
+
   Future<ChatDatabaseSnapshotInfo> createBackupDatabaseSnapshot(
     File destinationFile, {
     BackupProgressSink? onProgress,
@@ -2520,6 +2807,7 @@ class ChatService extends ChangeNotifier {
     Duration timeout = const Duration(minutes: 10),
   }) async {
     if (!_initialized) await init();
+    await flushAcceptedUiState();
     final sourcePath = _databaseFile.path;
     final destinationPath = destinationFile.path;
     try {
@@ -2585,6 +2873,8 @@ class ChatService extends ChangeNotifier {
     _messagesCache.clear();
     _draftConversations.clear();
     _temporaryConversationIds.clear();
+    _temporaryImageSettings.clear();
+    _temporaryCompressionSettings.clear();
     _temporaryToolEvents.clear();
     _temporaryProviderArtifacts.clear();
     _toolEventsCache.clear();
@@ -2594,6 +2884,7 @@ class ChatService extends ChangeNotifier {
     _currentConversationId = null;
     await _backfillAssetReferencesForCurrentRoot();
     await _loadConversationsCache();
+    await _contextCompression?.restore();
     notifyListeners();
   }
 
@@ -2627,6 +2918,16 @@ class ChatService extends ChangeNotifier {
   ) async {
     if (!_initialized) await init();
 
+    if (_temporaryConversationIds.contains(conversationId)) {
+      final messages = _messagesCache.putIfAbsent(conversationId, () => []);
+      if (messages.any((m) => m.id == message.id)) return;
+      messages.add(message);
+      _messageOrderIds[conversationId] = messages.map((m) => m.id).toList();
+      _messageCounts[conversationId] = messages.length;
+      _bumpContextRevision(conversationId);
+      notifyListeners();
+      return;
+    }
     final conversation = _conversationsCache[conversationId];
     if (conversation == null) return;
     final order = await _loadMessageOrder(conversationId);
@@ -2639,7 +2940,7 @@ class ChatService extends ChangeNotifier {
     if (_messageCanOwnAssets(message)) {
       await _synchronizeMessageAssetsBestEffort(message);
     }
-    _conversationsCache[conversationId] = persisted;
+    _conversationsCache[conversationId] = persisted.conversation;
     order.add(message.id);
     _messageCounts[conversationId] = order.length;
 
@@ -2663,28 +2964,35 @@ class ChatService extends ChangeNotifier {
     return c?.mcpServerIds ?? const <String>[];
   }
 
+  /// Null restores inheritance; an empty list explicitly disables all MCP.
   Future<void> setConversationMcpServers(
     String conversationId,
-    List<String> serverIds,
-  ) async {
+    List<String>? serverIds,
+  ) => _serializeConversationPublication(conversationId, () async {
     if (!_initialized) await init();
-    if (_draftConversations.containsKey(conversationId)) {
-      final draft = _draftConversations[conversationId]!;
-      draft.mcpServerIds = List.of(serverIds);
-      draft.updatedAt = DateTime.now();
+    final ids = serverIds?.toSet().toList();
+    final draft = _draftConversations[conversationId];
+    if (draft != null) {
+      final updated = draft.copyWith(
+        mcpServerIds: ids ?? const [],
+        extras: ConversationMcpSettings.updateExtras(
+          draft.extras,
+          override: ids != null,
+        ),
+        updatedAt: DateTime.now(),
+      );
+      _draftConversations[conversationId] = updated;
+      _repo.composerDrafts.updateSeed(updated);
       _bumpContextRevision(conversationId);
       notifyListeners();
       return;
     }
-    final c = _conversationsCache[conversationId];
-    if (c == null) return;
-    c.mcpServerIds = List.of(serverIds);
-    c.updatedAt = DateTime.now();
-    await _saveConversation(c);
+    await _repo.updateConversationMcpServers(conversationId, ids);
+    await _refreshConversation(conversationId);
     _bumpConversationListRevision();
     _bumpContextRevision(conversationId);
     notifyListeners();
-  }
+  });
 
   Future<void> toggleConversationMcpServer(
     String conversationId,
@@ -2789,19 +3097,38 @@ class ChatService extends ChangeNotifier {
   /// Reads extras, applies [update], writes the result, and refreshes the cache.
   Future<void> updateConversationExtras(
     String conversationId,
-    Map<String, dynamic> Function(Map<String, dynamic> current) update,
-  ) async {
+    Map<String, dynamic> Function(Map<String, dynamic> current) update, {
+    Conversation? expectedOwner,
+  }) async {
     final draft = _draftConversations[conversationId];
     if (draft != null) {
-      _draftConversations[conversationId] = draft.copyWith(
-        extras: update(Map<String, dynamic>.from(draft.extras)),
-      );
+      if (expectedOwner != null &&
+          draft.assistantId != expectedOwner.assistantId) {
+        throw StateError('context_changed');
+      }
+      final extras =
+          _initialized &&
+              !_temporaryConversationIds.contains(conversationId) &&
+              _repo.composerDrafts.isNewEntry(conversationId)
+          ? await _repo.composerDrafts.updateNewEntryExtras(
+              conversationId,
+              update,
+              expectedOwner: expectedOwner,
+            )
+          : update(Map<String, dynamic>.from(draft.extras));
+      final current = _draftConversations[conversationId];
+      if (current == null) throw StateError('conversation_not_found');
+      _draftConversations[conversationId] = current.copyWith(extras: extras);
       _bumpContextRevision(conversationId);
       notifyListeners();
       return;
     }
     if (!_initialized) return;
-    await _repo.updateConversationExtras(conversationId, update);
+    await _repo.updateConversationExtras(
+      conversationId,
+      update,
+      expectedOwner: expectedOwner,
+    );
     await _refreshConversation(conversationId);
     _bumpContextRevision(conversationId);
     notifyListeners();
@@ -2900,11 +3227,54 @@ class ChatService extends ChangeNotifier {
     return changed;
   }
 
+  Future<bool> isUiContextCurrent(UiContextSource source) async {
+    if (!_initialized) await init();
+    return isTemporaryConversation(source.conversationId)
+        ? _temporaryUiContextCurrent(source)
+        : _repo.isUiContextCurrent(source);
+  }
+
+  bool _temporaryUiContextCurrent(UiContextSource source) {
+    final message = _cachedTemporaryMessage(source.revisionId);
+    final conversation = _draftConversations[source.conversationId];
+    if (message == null || conversation == null) return false;
+    final group = message.groupId ?? message.id;
+    final revisions = (_messagesCache[source.conversationId] ?? [])
+        .where((m) => (m.groupId ?? m.id) == group)
+        .toList();
+    return uiContextSourceMatches(
+      source,
+      message,
+      selectedRevisionId: revisions.isEmpty
+          ? null
+          : _selectTimelineRevision(
+              revisions,
+              conversation.versionSelections[group],
+            ).id,
+    );
+  }
+
+  ChatMessage _withTemporaryUiContext(
+    ChatMessage message,
+    UiContextSubmission? request,
+  ) {
+    if (request == null) return message;
+    if (message.role != 'user') throw StateError('ui_context_requires_user');
+    final source = request.attachment.source;
+    return message.copyWith(
+      parts: request.resolve(
+        message.parts,
+        sourceIsCurrent: source != null && _temporaryUiContextCurrent(source),
+      ),
+    );
+  }
+
   Future<ChatMessage> addMessage({
     required String conversationId,
     required String role,
     String content = '',
     List<MessagePart>? parts,
+    List<QuoteRef> quotes = const [],
     String? modelId,
     String? providerId,
     int? totalTokens,
@@ -2916,7 +3286,8 @@ class ChatService extends ChangeNotifier {
     int? version,
     bool selectVersion = false,
     String? temporaryAfterGroupId,
-  }) async {
+    UiContextSubmission? uiContext,
+  }) => _serializeConversationPublication(conversationId, () async {
     if (!_initialized) await init();
 
     var conversation = _conversationsCache[conversationId];
@@ -2939,10 +3310,11 @@ class ChatService extends ChangeNotifier {
       }
     }
 
-    final message = ChatMessage(
+    var message = ChatMessage(
       role: role,
       content: parts == null ? content : null,
       parts: parts,
+      quotes: quotes,
       conversationId: conversationId,
       modelId: modelId,
       providerId: providerId,
@@ -2962,6 +3334,7 @@ class ChatService extends ChangeNotifier {
 
     int? temporaryInsertIndex;
     if (temporary) {
+      message = _withTemporaryUiContext(message, uiContext);
       if (temporaryAfterGroupId != null) {
         final messages = _messagesCache[conversationId]!;
         final anchorIndex = messages.indexWhere(
@@ -2978,6 +3351,9 @@ class ChatService extends ChangeNotifier {
       }
       conversation.updatedAt = DateTime.now();
       if (selectVersion) {
+        _revokeTemporaryContext(conversationId, {
+          message.groupId ?? message.id,
+        });
         conversation.versionSelections[message.groupId ?? message.id] =
             message.version;
       }
@@ -2990,13 +3366,15 @@ class ChatService extends ChangeNotifier {
         conversation: conversation,
         message: message,
         selectVersion: selectVersion,
+        uiContext: uiContext,
       );
+      message = persisted.message;
       if (_messageCanOwnAssets(message)) {
         await _synchronizeMessageAssetsBestEffort(message);
       }
       _draftConversations.remove(conversationId);
-      _conversationsCache[conversationId] = persisted;
-      conversation = persisted;
+      _conversationsCache[conversationId] = persisted.conversation;
+      conversation = persisted.conversation;
       _messageCounts[conversationId] = await _repo.getMessageCount(
         conversationId,
       );
@@ -3020,15 +3398,17 @@ class ChatService extends ChangeNotifier {
 
     notifyListeners();
     return message;
-  }
+  });
 
   Future<GenerationBeginResult> beginSendGeneration({
     required String conversationId,
     required List<MessagePart> userParts,
+    List<QuoteRef> quotes = const [],
     required String modelId,
     required String providerId,
     DraftSubmission? draftSubmission,
-  }) async {
+    UiContextSubmission? uiContext,
+  }) => _serializeConversationPublication(conversationId, () async {
     if (!_initialized) await init();
     if (isTemporaryConversation(conversationId)) {
       throw StateError('temporary_generation_is_not_persisted');
@@ -3044,6 +3424,7 @@ class ChatService extends ChangeNotifier {
       id: draftSubmission?.id,
       role: 'user',
       parts: userParts,
+      quotes: quotes,
       conversationId: conversationId,
     );
     final assistantMessage = ChatMessage(
@@ -3060,10 +3441,11 @@ class ChatService extends ChangeNotifier {
       assistantMessage: assistantMessage,
       runId: const Uuid().v4(),
       draftSubmission: draftSubmission,
+      uiContext: uiContext,
     );
     await _publishGenerationBegin(result);
     return result;
-  }
+  });
 
   Future<GenerationBeginResult> beginRegeneration({
     required String conversationId,
@@ -3072,7 +3454,8 @@ class ChatService extends ChangeNotifier {
     required String groupId,
     required int version,
     required bool truncateFuture,
-  }) async {
+    String? expectedContextState,
+  }) => _serializeConversationPublication(conversationId, () async {
     if (!_initialized) await init();
     if (isTemporaryConversation(conversationId)) {
       throw StateError('temporary_generation_is_not_persisted');
@@ -3090,6 +3473,7 @@ class ChatService extends ChangeNotifier {
       version: version,
     );
     final result = await _repo.beginRegeneration(
+      expectedContextState: expectedContextState,
       conversation: conversation,
       assistantMessage: assistantMessage,
       runId: const Uuid().v4(),
@@ -3102,7 +3486,7 @@ class ChatService extends ChangeNotifier {
     }
     await _publishGenerationBegin(result);
     return result;
-  }
+  });
 
   Future<GenerationBeginResult> beginAssistantGeneration({
     required String conversationId,
@@ -3110,7 +3494,8 @@ class ChatService extends ChangeNotifier {
     required String providerId,
     required String anchorGroupId,
     required bool truncateFuture,
-  }) async {
+    String? expectedContextState,
+  }) => _serializeConversationPublication(conversationId, () async {
     if (!_initialized) await init();
     if (isTemporaryConversation(conversationId)) {
       throw StateError('temporary_generation_is_not_persisted');
@@ -3126,6 +3511,7 @@ class ChatService extends ChangeNotifier {
       isStreaming: true,
     );
     final result = await _repo.beginAssistantGeneration(
+      expectedContextState: expectedContextState,
       conversation: conversation,
       assistantMessage: assistantMessage,
       anchorGroupId: anchorGroupId,
@@ -3137,7 +3523,7 @@ class ChatService extends ChangeNotifier {
     _firstGroupIndicesCache.remove(conversationId);
     await _publishGenerationBegin(result);
     return result;
-  }
+  });
 
   Future<void> _publishGenerationBegin(GenerationBeginResult result) async {
     final conversationId = result.conversation.id;
@@ -3162,6 +3548,7 @@ class ChatService extends ChangeNotifier {
     _touchMessageCache(conversationId);
     _bumpConversationListRevision();
     _bumpContextRevision(conversationId);
+    await loadContextOperations(conversationId, refresh: true);
     notifyListeners();
   }
 
@@ -3314,6 +3701,13 @@ class ChatService extends ChangeNotifier {
     // Temporary conversations live only in memory.
     final temporaryMessage = _cachedTemporaryMessage(messageId);
     if (temporaryMessage != null) {
+      if (!temporaryMessage.isStreaming &&
+          ((content != null && content != temporaryMessage.content) ||
+              parts != null)) {
+        _revokeTemporaryContext(temporaryMessage.conversationId, {
+          ContextHistory.group(temporaryMessage),
+        });
+      }
       _replaceCachedMessage(
         temporaryMessage.copyWith(
           content: content,
@@ -3367,7 +3761,10 @@ class ChatService extends ChangeNotifier {
     }
 
     _replaceCachedMessage(updatedMessage);
-    if (shouldBump) _bumpContextRevision(updatedMessage.conversationId);
+    if (shouldBump) {
+      _bumpContextRevision(updatedMessage.conversationId);
+      await loadContextOperations(updatedMessage.conversationId, refresh: true);
+    }
     if (notify) notifyListeners();
   }
 
@@ -3426,13 +3823,26 @@ class ChatService extends ChangeNotifier {
     int? checkpointSeq,
     String? errorCode,
   }) async {
-    if (!_initialized) return null;
+    if (!_initialized) {
+      message.hydrateGenerationState(terminalState);
+      return null;
+    }
     if (isTemporaryConversation(message.conversationId)) {
       await updateStreamingCheckpointSilent(message, toolEvents);
+      message.hydrateGenerationState(terminalState);
       return null;
     }
     if (generationRunId == null) {
       await updateStreamingCheckpointSilent(message, toolEvents);
+      message.hydrateGenerationState(terminalState);
+      if (_messageCanOwnAssets(message) ||
+          toolEvents.any(
+            (event) =>
+                browserPreviewImageFromToolEvent(event) != null ||
+                chatImageAssetsFromToolEvent(event).isNotEmpty,
+          )) {
+        await _synchronizePersistedMessageAssetsBestEffort(message.id);
+      }
       _statisticsRevision++;
       notifyListeners();
       return null;
@@ -3450,8 +3860,15 @@ class ChatService extends ChangeNotifier {
       checkpointSeq: checkpointSeq,
       errorCode: errorCode,
     );
-    if (_messageCanOwnAssets(message)) {
-      await _synchronizeMessageAssetsBestEffort(message);
+    message.hydrateGenerationState(run.state);
+    if (_messageCanOwnAssets(message) ||
+        toolEvents.any(
+          (event) =>
+              browserPreviewImageFromToolEvent(event) != null ||
+              chatImageAssetsFromToolEvent(event).isNotEmpty,
+        )) {
+      // Tool-event overlays may be ahead of the message's streaming parts.
+      await _synchronizePersistedMessageAssetsBestEffort(message.id);
     }
     _replaceCachedMessage(message);
     _toolEventsCache[message.id] = List<Map<String, dynamic>>.of(toolEvents);
@@ -3530,6 +3947,13 @@ class ChatService extends ChangeNotifier {
       return;
     }
     await _repo.setToolEvents(assistantMessageId, events);
+    if (events.any(
+      (event) =>
+          browserPreviewImageFromToolEvent(event) != null ||
+          chatImageAssetsFromToolEvent(event).isNotEmpty,
+    )) {
+      await _synchronizePersistedMessageAssetsBestEffort(assistantMessageId);
+    }
     _toolEventsCache[assistantMessageId] = List<Map<String, dynamic>>.of(
       events,
     );
@@ -3587,9 +4011,7 @@ class ChatService extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    await _repo.setToolEvents(assistantMessageId, list);
-    _toolEventsCache[assistantMessageId] = list;
-    notifyListeners();
+    await setToolEvents(assistantMessageId, list);
   }
 
   // Gemini thought signature persistence (per assistant message)
@@ -3686,104 +4108,141 @@ class ChatService extends ChangeNotifier {
     bool preserveVersions = false,
   }) async {
     if (!_initialized) await init();
+    final activationOwner = _currentConversationId;
+    await loadContextOperations(sourceConversationId);
     final source = _conversationsCache[sourceConversationId];
     if (source == null) throw StateError('conversation_missing');
-    if (preserveVersions) {
-      final forked = await _repo.forkConversationWithVersions(
-        sourceId: sourceConversationId,
-        targetRevisionId: sourceRevisionId,
-        title: source.title,
-        assistantId: source.assistantId,
-      );
-      if (forked == null) throw StateError('linear_fork_target_missing');
-      _conversationsCache[forked.id] = forked;
-      _messageOrderIds[forked.id] = List<String>.of(forked.messageIds);
-      _messageCounts[forked.id] = forked.messageIds.length;
-      _bumpConversationListRevision();
-      _currentConversationId = forked.id;
-      notifyListeners();
-      return forked;
-    }
-    final targetMessage = await _repo.getMessage(sourceRevisionId);
-    if (targetMessage == null ||
-        targetMessage.conversationId != sourceConversationId) {
-      throw StateError('linear_fork_target_missing');
-    }
-    final targetGroupId = targetMessage.groupId ?? targetMessage.id;
-    final probe = await _repo.loadLinearMessageWindow(
-      conversationId: sourceConversationId,
-      fromStart: true,
-      limit: 1,
-    );
-    final window = await _repo.loadLinearMessageWindow(
-      conversationId: sourceConversationId,
-      fromStart: true,
-      limit: probe.totalSlotCount,
-    );
-    final targetIndex = window.slots.indexWhere(
-      (slot) => slot.groupId == targetGroupId,
-    );
-    if (targetIndex < 0) throw StateError('linear_fork_target_not_visible');
-    final sourceMessages = await _repo.getMessagesByIds([
-      for (final slot in window.slots.take(targetIndex + 1)) slot.revisionId,
-    ]);
-    // Older messages and other versions must not inherit the latest suggestions.
-    final suggestions =
-        targetMessage.role == 'assistant' &&
-            !targetMessage.isStreaming &&
-            window.slots.last.revisionId == sourceRevisionId
-        ? List<String>.of(source.chatSuggestions)
-        : const <String>[];
-    final sourceExtras = Map<String, dynamic>.from(source.extras);
-    final persisted = await createConversation(
+    final forked = await _repo.forkConversationWithVersions(
+      sourceId: sourceConversationId,
+      preserveVersions: preserveVersions,
+      targetRevisionId: sourceRevisionId,
       title: source.title,
       assistantId: source.assistantId,
     );
-    await _copyConversationSettingsFrom(persisted.id, sourceExtras);
-    _messagesCache[persisted.id] = <ChatMessage>[];
-    _messageOrderIds[persisted.id] = <String>[];
-    _messageCounts[persisted.id] = 0;
-    await _cloneMessagesInto(persisted.id, sourceMessages);
-    if (suggestions.isNotEmpty) {
-      await updateConversationSuggestions(persisted.id, suggestions);
-    }
-    _currentConversationId = persisted.id;
+    if (forked == null) throw StateError('linear_fork_target_missing');
+    _conversationsCache[forked.id] = forked;
+    _messageOrderIds[forked.id] = List<String>.of(forked.messageIds);
+    _messageCounts[forked.id] = forked.messageIds.length;
+    if (!preserveVersions) await loadMessages(forked.id);
+    _bumpConversationListRevision();
+    _activateForkIfCurrent(forked.id, activationOwner);
     notifyListeners();
-    return getConversation(persisted.id) ?? persisted;
+    return forked;
   }
 
   Future<Conversation> forkConversationFromMessages({
     required String title,
     required String? assistantId,
     required List<ChatMessage> sourceMessages,
+    bool activate = true,
   }) async {
     if (!_initialized) await init();
     Map<String, dynamic> sourceExtras = const <String, dynamic>{};
+    List<String>? sourceMcpServerIds;
     for (final message in sourceMessages) {
       final existing = getConversation(message.conversationId);
       if (existing != null) {
         sourceExtras = Map<String, dynamic>.from(existing.extras);
+        if (ConversationMcpSettings.isOverridden(existing)) {
+          sourceMcpServerIds = List<String>.of(existing.mcpServerIds);
+        }
         break;
       }
     }
-    final persisted = await createConversation(
+    return _forkSelectedMessages(
       title: title,
       assistantId: assistantId,
+      sourceMessages: sourceMessages,
+      sourceExtras: sourceExtras,
+      sourceMcpServerIds: sourceMcpServerIds,
+      activationOwner: _currentConversationId,
+      activate: activate,
     );
-    await _copyConversationSettingsFrom(persisted.id, sourceExtras);
-    _messagesCache[persisted.id] = <ChatMessage>[];
-    _messageOrderIds[persisted.id] = <String>[];
-    _messageCounts[persisted.id] = 0;
-    await _cloneMessagesInto(persisted.id, sourceMessages);
-    _currentConversationId = persisted.id;
+  }
+
+  Future<Conversation> _forkSelectedMessages({
+    required String title,
+    required String? assistantId,
+    required List<ChatMessage> sourceMessages,
+    required Map<String, dynamic> sourceExtras,
+    required List<String>? sourceMcpServerIds,
+    required String? activationOwner,
+    bool activate = true,
+    bool temporary = false,
+    Future<void> Function(Conversation)? beforePublish,
+  }) async {
+    // Cache-only metadata belongs to temporary sources too. Capture it before
+    // the first await, since explicit navigation can discard that owner.
+    final cachedTools = {
+      for (final message in sourceMessages)
+        message.id: getToolEvents(message.id),
+    };
+    final cachedArtifacts = {
+      for (final kind in _providerArtifactKinds)
+        kind: {
+          for (final message in sourceMessages)
+            if (getProviderArtifact(message.id, kind) case final String payload)
+              message.id: payload,
+        },
+    };
+    final uiCopies = await _captureGenUiCopies(sourceMessages);
+    final persisted = Conversation(
+      title: title,
+      assistantId: assistantId,
+      extras: _extrasForNewConversation(assistantId),
+    );
+    if (temporary) _temporaryConversationIds.add(persisted.id);
+    _unpublishedForks.add(persisted.id);
+    try {
+      await _saveConversation(persisted);
+      await _copyConversationSettingsFrom(persisted.id, sourceExtras);
+      if (sourceMcpServerIds != null) {
+        await setConversationMcpServers(persisted.id, sourceMcpServerIds);
+      }
+      _messagesCache[persisted.id] = <ChatMessage>[];
+      _messageOrderIds[persisted.id] = <String>[];
+      _messageCounts[persisted.id] = 0;
+      await _cloneMessagesInto(
+        persisted.id,
+        sourceMessages,
+        uiCopies,
+        cachedTools: cachedTools,
+        cachedArtifacts: cachedArtifacts,
+      );
+      await beforePublish?.call(getConversation(persisted.id)!);
+    } catch (_) {
+      // This target belongs solely to the failed copy. Remove its committed
+      // partial rows and caches; keep the current owner and temporary assets.
+      if (temporary) {
+        _discardTemporaryConversation(persisted.id);
+      } else {
+        await _deletePersistedConversation(persisted.id);
+      }
+      notifyListeners();
+      rethrow;
+    } finally {
+      _unpublishedForks.remove(persisted.id);
+    }
+    if (activate) _activateForkIfCurrent(persisted.id, activationOwner);
+    _enforceMessageCacheLimits();
+    _bumpConversationListRevision();
     notifyListeners();
     return getConversation(persisted.id) ?? persisted;
+  }
+
+  void _activateForkIfCurrent(String targetId, String? activationOwner) {
+    if (_currentConversationId != activationOwner) return;
+    _discardTemporaryConversation(activationOwner);
+    _currentConversationId = targetId;
   }
 
   Future<void> _cloneMessagesInto(
     String targetConversationId,
     List<ChatMessage> sourceMessages,
-  ) async {
+    Map<String, UiRevisionTransfer> uiCopies, {
+    required Map<String, List<Map<String, dynamic>>> cachedTools,
+    required Map<String, Map<String, String>> cachedArtifacts,
+  }) async {
     final sourceIds = [
       for (final message in sourceMessages)
         if (message.id.isNotEmpty) message.id,
@@ -3805,8 +4264,18 @@ class ChatService extends ChangeNotifier {
     );
 
     final cloned = <ChatMessage>[];
+    final messageIdMap = {
+      for (final message in sourceMessages) message.id: const Uuid().v4(),
+    };
     for (final message in sourceMessages) {
       final forked = ChatMessage(
+        id: messageIdMap[message.id],
+        quotes: [
+          for (final quote in message.quotes)
+            quote.withMessageId(
+              messageIdMap[quote.messageId] ?? quote.messageId,
+            ),
+        ],
         role: message.role,
         parts: message.parts,
         timestamp: message.timestamp,
@@ -3831,7 +4300,9 @@ class ChatService extends ChangeNotifier {
       );
       await addMessageDirectly(targetConversationId, forked);
       cloned.add(forked);
-      if (message.role == 'user') {
+      messageIdMap[message.id] = forked.id;
+      if (message.role == 'user' &&
+          !isTemporaryConversation(targetConversationId)) {
         await _inheritImageOcrArtifactsBestEffort(
           fromRevisionId: message.id,
           toRevisionId: forked.id,
@@ -3843,27 +4314,47 @@ class ChatService extends ChangeNotifier {
       // `_cacheMessageArtifacts`. Persist under the new ids and refresh the
       // in-memory caches so tool cards and thought signatures survive.
       final events =
-          toolEventsBySourceId[message.id] ?? getToolEvents(message.id);
+          toolEventsBySourceId[message.id] ??
+          cachedTools[message.id] ??
+          const [];
       if (events.isNotEmpty) {
         await setToolEvents(forked.id, events);
       }
       for (final kind in _providerArtifactKinds) {
         final payload =
             artifactsBySourceId[kind]?[message.id] ??
-            getProviderArtifact(message.id, kind);
+            cachedArtifacts[kind]?[message.id];
         if (payload != null && payload.isNotEmpty) {
           await setProviderArtifact(forked.id, kind, payload);
         }
       }
     }
-    await _cacheMessageArtifacts(cloned);
+    if (isTemporaryConversation(targetConversationId)) {
+      _messagesCache[targetConversationId] = cloned;
+      return;
+    }
+    await _repo.copyGenUiTransfer(
+      sources: uiCopies,
+      messageIdMap: messageIdMap,
+      targetConversationId: targetConversationId,
+    );
+    // Tool overlays can shift native surface ordinals. Publish the final parts
+    // and copied completion proof together, rather than retaining clone drafts.
+    final refreshed = await _repo.getMessagesByIds(
+      cloned.map((m) => m.id).toList(),
+    );
+    _messagesCache[targetConversationId] = refreshed;
+    await _cacheMessageArtifacts(refreshed);
   }
 
   Future<ChatMessage?> appendMessageVersion({
     required String messageId,
     String content = '',
     List<MessagePart>? parts,
+    List<QuoteRef>? quotes,
     DraftSubmission? draftSubmission,
+    UiContextSubmission? uiContext,
+    String? expectedContextState,
   }) async {
     if (!_initialized) await init();
     final temporaryOriginal = _cachedTemporaryMessage(messageId);
@@ -3874,6 +4365,9 @@ class ChatService extends ChangeNotifier {
       if (conversation == null || messages == null) return null;
 
       final groupId = temporaryOriginal.groupId ?? temporaryOriginal.id;
+      _revokeTemporaryContext(conversationId, {
+        groupId,
+      }, expectedState: expectedContextState);
       final versions = messages
           .where((message) => (message.groupId ?? message.id) == groupId)
           .map((message) => message.version);
@@ -3892,28 +4386,32 @@ class ChatService extends ChangeNotifier {
             temporaryOriginal.parts,
             content,
           );
-      final newMsg = ChatMessage(
-        role: temporaryOriginal.role,
-        parts: resolvedParts,
-        conversationId: conversationId,
-        modelId: temporaryOriginal.modelId,
-        providerId: temporaryOriginal.providerId,
-        totalTokens: null,
-        isStreaming: false,
-        reasoningText: preserveReasoning
-            ? temporaryOriginal.reasoningText
-            : null,
-        reasoningStartAt: preserveReasoning
-            ? temporaryOriginal.reasoningStartAt
-            : null,
-        reasoningFinishedAt: preserveReasoning
-            ? temporaryOriginal.reasoningFinishedAt
-            : null,
-        reasoningSegmentsJson: preserveReasoning
-            ? temporaryOriginal.reasoningSegmentsJson
-            : null,
-        groupId: groupId,
-        version: nextVersion,
+      final newMsg = _withTemporaryUiContext(
+        ChatMessage(
+          role: temporaryOriginal.role,
+          parts: resolvedParts,
+          quotes: quotes ?? temporaryOriginal.quotes,
+          conversationId: conversationId,
+          modelId: temporaryOriginal.modelId,
+          providerId: temporaryOriginal.providerId,
+          totalTokens: null,
+          isStreaming: false,
+          reasoningText: preserveReasoning
+              ? temporaryOriginal.reasoningText
+              : null,
+          reasoningStartAt: preserveReasoning
+              ? temporaryOriginal.reasoningStartAt
+              : null,
+          reasoningFinishedAt: preserveReasoning
+              ? temporaryOriginal.reasoningFinishedAt
+              : null,
+          reasoningSegmentsJson: preserveReasoning
+              ? temporaryOriginal.reasoningSegmentsJson
+              : null,
+          groupId: groupId,
+          version: nextVersion,
+        ),
+        uiContext,
       );
 
       final preserveArtifacts =
@@ -3945,15 +4443,19 @@ class ChatService extends ChangeNotifier {
       conversation.versionSelections[groupId] = nextVersion;
       conversation.updatedAt = DateTime.now();
       _bumpContextRevision(conversationId);
+      await loadContextOperations(conversationId, refresh: true);
       notifyListeners();
       return newMsg;
     }
 
     final result = await _repo.appendMessageVersion(
+      expectedContextState: expectedContextState,
       messageId: messageId,
       content: content,
       parts: parts,
+      quotes: quotes,
       draftSubmission: draftSubmission,
+      uiContext: uiContext,
     );
     if (result == null) return null;
     final newMsg = result.message;
@@ -3976,6 +4478,7 @@ class ChatService extends ChangeNotifier {
     _cacheLoadedMessages(cid, [newMsg]);
     _bumpConversationListRevision();
     _bumpContextRevision(cid);
+    await loadContextOperations(cid, refresh: true);
     notifyListeners();
     return newMsg;
   }
@@ -4120,13 +4623,18 @@ class ChatService extends ChangeNotifier {
   Future<void> setSelectedVersion(
     String conversationId,
     String groupId,
-    int version,
-  ) async {
+    int version, {
+    String? expectedContextState,
+  }) async {
     if (_draftConversations.containsKey(conversationId)) {
       final draft = _draftConversations[conversationId]!;
+      _revokeTemporaryContext(conversationId, {
+        groupId,
+      }, expectedState: expectedContextState);
       draft.versionSelections[groupId] = version;
       draft.updatedAt = DateTime.now();
       _bumpContextRevision(conversationId);
+      await loadContextOperations(conversationId, refresh: true);
       notifyListeners();
       return;
     }
@@ -4134,6 +4642,7 @@ class ChatService extends ChangeNotifier {
       throw StateError('message_version_missing');
     }
     final conversation = await _repo.setSelectedVersion(
+      expectedContextState: expectedContextState,
       conversationId: conversationId,
       groupId: groupId,
       version: version,
@@ -4142,6 +4651,7 @@ class ChatService extends ChangeNotifier {
     _conversationsCache[conversationId] = conversation;
     _bumpConversationListRevision();
     _bumpContextRevision(conversationId);
+    await loadContextOperations(conversationId, refresh: true);
     notifyListeners();
   }
 
@@ -4151,9 +4661,11 @@ class ChatService extends ChangeNotifier {
   ) async {
     if (_draftConversations.containsKey(conversationId)) {
       final draft = _draftConversations[conversationId]!;
+      _revokeTemporaryContext(conversationId, {groupId});
       draft.versionSelections.remove(groupId);
       draft.updatedAt = DateTime.now();
       _bumpContextRevision(conversationId);
+      await loadContextOperations(conversationId, refresh: true);
       notifyListeners();
       return;
     }
@@ -4166,6 +4678,7 @@ class ChatService extends ChangeNotifier {
     _conversationsCache[conversationId] = conversation;
     _bumpConversationListRevision();
     _bumpContextRevision(conversationId);
+    await loadContextOperations(conversationId, refresh: true);
     notifyListeners();
   }
 
@@ -4245,46 +4758,6 @@ class ChatService extends ChangeNotifier {
     if (changed > 0 || touchedCache) notifyListeners();
   }
 
-  Future<Conversation?> toggleTruncateAtTail(
-    String conversationId, {
-    String? defaultTitle,
-  }) async {
-    if (!_initialized) await init();
-    // Draft case
-    if (_draftConversations.containsKey(conversationId)) {
-      final draft = _draftConversations[conversationId]!;
-      final lastIndexPlusOne = draft.messageIds.length; // last index + 1
-      final newValue = (draft.truncateIndex == lastIndexPlusOne)
-          ? -1
-          : lastIndexPlusOne;
-      draft.truncateIndex = newValue;
-      if ((defaultTitle ?? '').isNotEmpty) draft.title = defaultTitle!;
-      draft.updatedAt = DateTime.now();
-      _bumpContextRevision(conversationId);
-      notifyListeners();
-      return draft;
-    }
-    // Persisted case
-    final c = _conversationsCache[conversationId];
-    if (c == null) return null;
-    final probe = await _repo.loadLinearMessageWindow(
-      conversationId: conversationId,
-      fromStart: true,
-      limit: 1,
-    );
-    if (probe.totalSlotCount == 0) return c;
-    c.truncateIndex = c.truncateIndex == probe.totalSlotCount
-        ? -1
-        : probe.totalSlotCount;
-    if ((defaultTitle ?? '').isNotEmpty) c.title = defaultTitle!;
-    c.updatedAt = DateTime.now();
-    await _saveConversation(c);
-    _bumpConversationListRevision();
-    _bumpContextRevision(conversationId);
-    notifyListeners();
-    return c;
-  }
-
   Future<void> deleteMessage(String messageId) async {
     if (!_initialized) return;
 
@@ -4293,6 +4766,18 @@ class ChatService extends ChangeNotifier {
     if (message == null) return;
 
     if (isTemporaryConversation(message.conversationId)) {
+      _revokeTemporaryContext(
+        message.conversationId,
+        {ContextHistory.group(message)},
+        removedGroups:
+            (_messagesCache[message.conversationId] ?? []).any(
+              (other) =>
+                  other.id != messageId &&
+                  ContextHistory.group(other) == ContextHistory.group(message),
+            )
+            ? {}
+            : {ContextHistory.group(message)},
+      );
       final conversation = _draftConversations[message.conversationId];
       conversation?.messageIds.remove(messageId);
       conversation?.chatSuggestions = const <String>[];
@@ -4301,6 +4786,7 @@ class ChatService extends ChangeNotifier {
       _temporaryToolEvents.remove(messageId);
       _temporaryProviderArtifacts.remove(messageId);
       _bumpContextRevision(message.conversationId);
+      await loadContextOperations(message.conversationId, refresh: true);
       notifyListeners();
       return;
     }
@@ -4317,6 +4803,7 @@ class ChatService extends ChangeNotifier {
     required String conversationId,
     required Set<String> messageIds,
     required Map<String, int?> versionSelectionChanges,
+    String? expectedContextState,
   }) async {
     if (!_initialized || messageIds.isEmpty) return const <String>{};
     if (_temporaryConversationIds.contains(conversationId)) {
@@ -4328,6 +4815,26 @@ class ChatService extends ChangeNotifier {
           .map((message) => message.id)
           .toSet();
       if (deletedIds.isEmpty) return const <String>{};
+      _revokeTemporaryContext(
+        conversationId,
+        {
+          for (final message in messages)
+            if (deletedIds.contains(message.id)) ContextHistory.group(message),
+          ...versionSelectionChanges.keys,
+        },
+        expectedState: expectedContextState,
+        removedGroups: {
+          for (final message in messages)
+            if (deletedIds.contains(message.id) &&
+                !messages.any(
+                  (other) =>
+                      !deletedIds.contains(other.id) &&
+                      ContextHistory.group(other) ==
+                          ContextHistory.group(message),
+                ))
+              ContextHistory.group(message),
+        },
+      );
       messages.removeWhere((message) => deletedIds.contains(message.id));
       conversation.messageIds.removeWhere(deletedIds.contains);
       conversation.chatSuggestions = const <String>[];
@@ -4345,10 +4852,12 @@ class ChatService extends ChangeNotifier {
         _temporaryProviderArtifacts.remove(id);
       }
       _bumpContextRevision(conversationId);
+      await loadContextOperations(conversationId, refresh: true);
       notifyListeners();
       return Set<String>.unmodifiable(deletedIds);
     }
     final result = await _repo.deleteMessages(
+      expectedContextState: expectedContextState,
       conversationId: conversationId,
       messageIds: messageIds,
       versionSelectionChanges: versionSelectionChanges,
@@ -4368,11 +4877,13 @@ class ChatService extends ChangeNotifier {
     await _cleanupOrphanUploads();
     _bumpConversationListRevision();
     _bumpContextRevision(conversationId);
+    await loadContextOperations(conversationId, refresh: true);
     notifyListeners();
     return Set<String>.unmodifiable(deletedIds);
   }
 
   void setCurrentConversation(String? id) {
+    if (_unpublishedForks.contains(id)) return;
     if (id != _currentConversationId) {
       _discardTemporaryConversation(_currentConversationId);
     }
@@ -4383,8 +4894,10 @@ class ChatService extends ChangeNotifier {
 
   Future<void> clearAllData({bool deleteUploads = true}) async {
     if (!_initialized) await init();
+    await _contextCompression?.cancelAll();
 
     await _repo.composerDrafts.overwrite(_repo.clearAllData);
+    await _contextCompression?.restore();
     for (final id in _temporaryConversationIds) {
       _rememberDiscardedTemporaryConversation(id);
     }
@@ -4392,6 +4905,8 @@ class ChatService extends ChangeNotifier {
     _conversationsCache.clear();
     _draftConversations.clear();
     _temporaryConversationIds.clear();
+    _temporaryImageSettings.clear();
+    _temporaryCompressionSettings.clear();
     _temporaryToolEvents.clear();
     _temporaryProviderArtifacts.clear();
     _toolEventsCache.clear();
@@ -4409,10 +4924,11 @@ class ChatService extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _deleteUploadDirectory() async {
-    final uploadDir = await AppDirectories.getUploadDirectory();
-    if (await uploadDir.exists()) await uploadDir.delete(recursive: true);
-  }
+  Future<void> _deleteUploadDirectory() =>
+      AttachmentFileLock.synchronized(() async {
+        final uploadDir = await AppDirectories.getUploadDirectory();
+        if (await uploadDir.exists()) await uploadDir.delete(recursive: true);
+      });
 
   // Uploads stats: count and total size of files under app documents/upload
   Future<UploadStats> getUploadStats() async {
@@ -4470,8 +4986,11 @@ class ChatService extends ChangeNotifier {
       )) {
         return false;
       }
-      draft.assistantId = assistantId;
-      draft.updatedAt = DateTime.now();
+      _draftConversations[conversationId] = draft.copyWith(
+        assistantId: assistantId,
+        updatedAt: DateTime.now(),
+        extras: ToolPermissionMode.withoutGrant(draft.extras),
+      );
       _bumpContextRevision(conversationId);
       if (notify) notifyListeners();
       return true;
@@ -4490,9 +5009,12 @@ class ChatService extends ChangeNotifier {
       ),
     );
     if (!moved) return false;
-    c.assistantId = assistantId;
-    c.updatedAt = updatedAt;
-    c.injectedMemoryHash = null;
+    _conversationsCache[conversationId] = c.copyWith(
+      assistantId: assistantId,
+      updatedAt: updatedAt,
+      clearInjectedMemoryHash: true,
+      extras: ToolPermissionMode.withoutGrant(c.extras),
+    );
     _bumpContextRevision(conversationId);
     if (notify) {
       _bumpConversationListRevision();

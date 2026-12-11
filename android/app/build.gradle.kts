@@ -69,7 +69,11 @@ android {
 
     buildTypes {
         getByName("release") {
-            if (keystorePropertiesFile.exists()) {
+            if (providers.gradleProperty("kelivo-sync-release").orNull == "true") {
+                // Preserve the installed sync app's package and signing identity.
+                applicationIdSuffix = ".sync"
+                signingConfig = signingConfigs.getByName("debug")
+            } else if (keystorePropertiesFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }

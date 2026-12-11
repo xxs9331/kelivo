@@ -13,14 +13,21 @@ import '../../../theme/app_font_weights.dart';
 Future<String?> showShareDestinationSheet(
   BuildContext context, {
   required List<Conversation> conversations,
+  bool importing = false,
 }) => showFormSheet<String>(
   context,
-  builder: (_) => ShareDestinationSheet(conversations: conversations),
+  builder: (_) =>
+      ShareDestinationSheet(conversations: conversations, importing: importing),
 );
 
 class ShareDestinationSheet extends StatefulWidget {
-  const ShareDestinationSheet({super.key, required this.conversations});
+  const ShareDestinationSheet({
+    super.key,
+    required this.conversations,
+    this.importing = false,
+  });
   final List<Conversation> conversations;
+  final bool importing;
   @override
   State<ShareDestinationSheet> createState() => _ShareDestinationSheetState();
 }
@@ -82,12 +89,16 @@ class _ShareDestinationSheetState extends State<ShareDestinationSheet> {
           ),
         );
     return FormSheet(
-      title: l10n.incomingShareMoveTo,
+      title: widget.importing
+          ? l10n.incomingShareTitle
+          : l10n.incomingShareMoveTo,
       children: [
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 6),
           child: Text(
-            l10n.incomingShareMoveHint,
+            widget.importing
+                ? l10n.incomingShareDestinationHint
+                : l10n.incomingShareMoveHint,
             style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
           ),
         ),

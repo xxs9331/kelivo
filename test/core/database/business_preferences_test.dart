@@ -62,6 +62,54 @@ void main() {
     },
   );
 
+  test('reads stored integer and fractional preferences as doubles', () async {
+    const values = <String, num>{
+      'display_chat_input_background_opacity_dark_v1': 0,
+      'display_chat_input_background_opacity_light_v1': 0.9500000000000002,
+      'display_chat_background_mask_strength_v1': 1,
+      'desktop_sidebar_width_v1': 300,
+      'tts_speech_rate_v1': 0.75,
+      'tts_pitch_v1': 1,
+    };
+    await repository.replaceSnapshot(
+      BusinessSettingsRouter.normalizeAndRoute(values),
+    );
+
+    final preferences = BusinessPreferences(repository);
+    await preferences.load();
+
+    for (final entry in values.entries) {
+      final value = preferences.getDouble(entry.key);
+      expect(value, isA<double>(), reason: entry.key);
+      expect(value, entry.value.toDouble(), reason: entry.key);
+      if (entry.value is int) {
+        expect(preferences.getInt(entry.key), entry.value);
+        expect(await repository.getPreference(entry.key), isA<int>());
+      }
+    }
+    expect(preferences.getDouble('missing_preference'), isNull);
+  });
+
+  test('getDouble rejects non-numeric preferences', () async {
+    await repository.replaceSnapshot(
+      BusinessSettingsRouter.normalizeAndRoute({
+        'theme_mode_v1': '0',
+        'use_dynamic_color_v1': false,
+        'pinned_models_v1': <String>[],
+      }),
+    );
+    final preferences = BusinessPreferences(repository);
+    await preferences.load();
+
+    for (final key in [
+      'theme_mode_v1',
+      'use_dynamic_color_v1',
+      'pinned_models_v1',
+    ]) {
+      expect(() => preferences.getDouble(key), throwsA(isA<TypeError>()));
+    }
+  });
+
   test(
     'persists preference writes and removals across a cold reload',
     () async {
@@ -87,6 +135,40 @@ void main() {
       expect(reloaded.getStringList('pinned_models_v1'), <String>[
         'OpenAI::gpt-test',
       ]);
+    },
+  );
+
+  test(
+    'invalid assistant writes cannot replace the last readable snapshot',
+    () async {
+      final preferences = BusinessPreferences(repository);
+      await preferences.load();
+      final source = jsonEncode([
+        {'id': 'original-id', 'name': 'Original'},
+      ]);
+      await preferences.setString('assistants_v1', source);
+
+      await expectLater(
+        preferences.setString(
+          'assistants_v1',
+          jsonEncode([
+            {
+              'id': 'replacement-id',
+              'name': 'Invalid',
+              'skillIds': 'not-a-list',
+            },
+          ]),
+        ),
+        throwsFormatException,
+      );
+      expect(preferences.getString('assistants_v1'), source);
+      final stored = await repository.readEntities(
+        BusinessEntityKind.assistant,
+      );
+      expect(stored.single.id, 'original-id');
+      final reloaded = BusinessPreferences(repository);
+      await reloaded.load();
+      expect(reloaded.getString('assistants_v1'), source);
     },
   );
 

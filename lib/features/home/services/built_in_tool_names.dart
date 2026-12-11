@@ -3,6 +3,8 @@ import '../../../core/services/search/search_tool_service.dart';
 import '../../../core/services/search/web_fetch_tool_service.dart';
 import '../../../core/services/workspace/workspace_tools_service.dart';
 import 'local_tools_service.dart';
+import 'energy_widget_tool.dart';
+import 'energy_diary.dart';
 
 /// Client-side built-in function names that MCP tools must not expose.
 ///
@@ -13,6 +15,11 @@ abstract final class BuiltInToolNames {
     SearchToolService.toolName,
     WebFetchToolService.toolName,
     'builtin_search',
+    'read_chat_image',
+    EnergyWidgetTool.name,
+    EnergyDiary.readName,
+    EnergyDiary.recordName,
+    'read_chat_context',
     ...MemoryTools.allToolNames,
     ...MemoryTools.legacyToolNames,
     ...LocalToolNames.all,

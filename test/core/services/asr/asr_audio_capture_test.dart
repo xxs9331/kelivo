@@ -1,10 +1,56 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:record/record.dart';
 
 import 'package:Kelivo/core/services/asr/asr_audio_capture.dart';
 
 void main() {
+  for (final dispose in [false, true]) {
+    test(
+      'ending pending microphone startup queues cancellation ($dispose)',
+      () async {
+        final recorder = _Recorder();
+        final capture = RecordAsrAudioCapture(recorder: recorder);
+        final starting = capture.start(sampleRate: 16000);
+        final ending = dispose ? capture.dispose() : capture.cancel();
+        await Future<void>.delayed(Duration.zero);
+        expect(recorder.events, ['start', 'cancel', if (dispose) 'dispose']);
+        recorder.startGate.complete(const Stream.empty());
+        await starting;
+        await ending;
+        await capture.dispose();
+        expect(
+          recorder.events.where((event) => event == 'cancel'),
+          hasLength(1),
+        );
+        expect(
+          recorder.events.where((event) => event == 'dispose'),
+          hasLength(1),
+        );
+      },
+    );
+  }
+
+  test(
+    'concurrent disposal releases once, even if cancellation fails',
+    () async {
+      final recorder = _Recorder()..cancelGate = Completer<void>();
+      final capture = RecordAsrAudioCapture(recorder: recorder);
+      recorder.startGate.complete(const Stream.empty());
+      await capture.start(sampleRate: 16000);
+      final disposing = capture.dispose();
+      final failed = expectLater(disposing, throwsStateError);
+      await capture.dispose();
+      expect(recorder.events, ['start', 'cancel']);
+      expect(capture.start(sampleRate: 16000), throwsStateError);
+      recorder.cancelGate!.completeError(StateError('microphone disconnected'));
+      await failed;
+      expect(recorder.events, ['start', 'cancel', 'dispose']);
+    },
+  );
+
   test('normalizedPcm16Level maps silence to zero', () {
     expect(normalizedPcm16Level(Uint8List(32)), 0);
     expect(normalizedPcm16Level(Uint8List(1)), 0);
@@ -48,4 +94,25 @@ void main() {
     expect(header.getUint32(40, Endian.little), pcm.length);
     expect(wav.sublist(44), pcm);
   });
+}
+
+class _Recorder extends Fake implements AudioRecorder {
+  final events = <String>[];
+  final startGate = Completer<Stream<Uint8List>>();
+  Completer<void>? cancelGate;
+
+  @override
+  Future<Stream<Uint8List>> startStream(RecordConfig config) {
+    events.add('start');
+    return startGate.future;
+  }
+
+  @override
+  Future<void> cancel() async {
+    events.add('cancel');
+    await cancelGate?.future;
+  }
+
+  @override
+  Future<void> dispose() async => events.add('dispose');
 }

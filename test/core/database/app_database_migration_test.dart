@@ -52,6 +52,7 @@ void main() {
         database.execute('CREATE TABLE intermediate_only (value TEXT);');
         database.userVersion = schemaVersion;
         database.close();
+        final originalBytes = await file.readAsBytes();
 
         await expectLater(
           DatabaseInstallationGate.ensureReady(appDataDirectory: directory),
@@ -59,11 +60,14 @@ void main() {
             isA<StateError>().having(
               (error) => error.message,
               'message',
-              'database_schema_too_new',
+              schemaVersion > AppDatabase.currentSchemaVersion
+                  ? 'database_schema_too_new'
+                  : 'database_schema_version',
             ),
           ),
         );
 
+        expect(await file.readAsBytes(), originalBytes);
         final after = sqlite.sqlite3.open(
           file.path,
           mode: sqlite.OpenMode.readOnly,

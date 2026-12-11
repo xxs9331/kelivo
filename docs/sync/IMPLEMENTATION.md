@@ -1,5 +1,7 @@
 # 多设备同步实施记录
 
+2026-10-13：用户已选择服务器唯一权威。本次实现与客户端行为以 [SERVER-CHAT.md](SERVER-CHAT.md) 为准；下文保留旧本地优先实现记录，原同步循环已退出配对客户端的实际读写入口。
+
 开发副本：WSL `/home/lenovo/projects/kelivo`，分支 `feature/device-sync`。
 用户设备：Android Kelivo 1.3.1，接受独立测试版；先在 WSL 联调，之后部署用户授权的远程服务器。
 提交目标：`https://github.com/xxs9331/kelivo`；手机使用 Kelivo，电脑优先使用 DSH / DS Bot，共享同步服务与对话历史。两端 Kelivo 仍可使用同一协议同步。

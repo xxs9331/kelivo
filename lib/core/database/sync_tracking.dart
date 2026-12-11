@@ -1,4 +1,5 @@
 import 'package:drift/drift.dart';
+import '../models/context_operation.dart';
 
 /// Triggers observe all write paths; remote apply and local reset suppress them
 /// inside their database transaction, so unrelated local writes are not lost.
@@ -53,6 +54,7 @@ END
       'message_part_rows',
       'message_prompt_rows',
       'message_asset_rows',
+      'provider_artifact_rows',
     ]) {
       const key = 'revision_id';
       for (final op in ['INSERT', 'UPDATE', 'DELETE']) {
@@ -77,6 +79,19 @@ BEGIN
   INSERT INTO sync_change_log_rows(kind,entity_id,updated_at,deleted)
   SELECT 'conversation',id,MAX($clock,updated_at+1),0
   FROM conversation_rows WHERE id=$row.conversation_id;
+END
+''');
+    }
+    for (final op in ['INSERT', 'UPDATE', 'DELETE']) {
+      final row = op == 'DELETE' ? 'OLD' : 'NEW';
+      await db.customStatement('''
+CREATE TRIGGER IF NOT EXISTS sync_context_${op.toLowerCase()}
+AFTER $op ON extension_entity_rows
+WHEN NOT ($suppressed) AND $row.kind='${ContextOperation.entityKind}'
+BEGIN
+  INSERT INTO sync_change_log_rows(kind,entity_id,updated_at,deleted)
+  SELECT 'conversation',id,MAX($clock,updated_at+1),0
+  FROM conversation_rows WHERE id=$row.id;
 END
 ''');
     }

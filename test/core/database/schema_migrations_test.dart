@@ -205,7 +205,7 @@ void main() {
     await old.close();
     final outcome = await SchemaMigrations.upgradeFileInPlace(file);
     expect(outcome.fromVersion, 3);
-    expect(outcome.toVersion, 4);
+    expect(outcome.toVersion, AppDatabase.currentSchemaVersion);
     final repo = ChatDatabaseRepository.open(file: file);
     try {
       await repo.ensureReady();
@@ -233,6 +233,87 @@ void main() {
       await repo.close();
     }
   });
+
+  for (final version in [4, 5]) {
+    test('upgrades published schema $version without losing its data', () async {
+      final file = databasePath();
+      final old = GeneratedHelper().databaseForVersion(
+        NativeDatabase(file),
+        version,
+      );
+      await old.customStatement('PRAGMA user_version=$version');
+      await old.customStatement(
+        "INSERT INTO conversation_rows(id,title,created_at,updated_at) VALUES ('existing','Keep this chat',100,100)",
+      );
+      if (version == 4) {
+        await old.customStatement(
+          "INSERT INTO sync_state_rows(key,value) VALUES ('cursor','123')",
+        );
+        await old.customStatement(
+          "INSERT INTO sync_change_log_rows(kind,entity_id,updated_at,deleted) VALUES ('conversation','existing',100,0)",
+        );
+      } else {
+        await old.customStatement(
+          "INSERT INTO message_rows(id,conversation_id,role,timestamp,message_order) VALUES ('revision','existing','assistant',100,0)",
+        );
+        await old.customStatement(
+          "INSERT INTO gen_ui_surface_state_rows(revision_id,surface_key,source_hash,updated_at) VALUES ('revision','surface','hash',100)",
+        );
+      }
+      await old.close();
+      await SchemaMigrations.upgradeFileInPlace(file);
+      final repo = ChatDatabaseRepository.open(file: file);
+      try {
+        await repo.ensureReady();
+        expect(
+          (await repo.getConversation('existing'))!.title,
+          'Keep this chat',
+        );
+        final raw = sqlite.sqlite3.open(
+          file.path,
+          mode: sqlite.OpenMode.readOnly,
+        );
+        try {
+          expect(raw.userVersion, 6);
+          expect(
+            raw.select(
+              "SELECT name FROM sqlite_schema WHERE name IN ('sync_state_rows','sync_change_log_rows','gen_ui_surface_state_rows')",
+            ),
+            hasLength(3),
+          );
+          if (version == 4) {
+            expect(
+              raw
+                  .select(
+                    "SELECT value FROM sync_state_rows WHERE key='cursor'",
+                  )
+                  .single['value'],
+              '123',
+            );
+            expect(
+              raw.select(
+                "SELECT * FROM sync_change_log_rows WHERE entity_id='existing'",
+              ),
+              isNotEmpty,
+            );
+          } else {
+            expect(
+              raw
+                  .select(
+                    "SELECT source_hash FROM gen_ui_surface_state_rows WHERE revision_id='revision'",
+                  )
+                  .single['source_hash'],
+              'hash',
+            );
+          }
+        } finally {
+          raw.close();
+        }
+      } finally {
+        await repo.close();
+      }
+    });
+  }
 
   test('upgrading is idempotent and does not rewrite a current file', () async {
     final file = await createV1Database();

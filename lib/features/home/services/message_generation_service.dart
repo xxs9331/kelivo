@@ -1,5 +1,13 @@
+import '../../../core/models/native_compaction.dart';
+import '../../../core/models/compression_config.dart';
+import '../../../core/services/api/native_compaction_context.dart';
+import '../../../core/services/api/providers/zhipu_layout_parsing.dart';
+import '../../../core/models/context_operation.dart';
+import '../../../core/services/api/request_image_context.dart';
+import '../../intelligent_ui/host/ui_context_submission.dart';
 import 'package:Kelivo/core/providers/external_mounts_provider.dart';
 import 'dart:async';
+import '../../../core/models/quote_ref.dart';
 import 'package:flutter/widgets.dart';
 import 'package:provider/provider.dart';
 import '../../../core/models/assistant.dart';
@@ -16,6 +24,8 @@ import '../../../core/providers/settings_provider.dart';
 import '../../../core/providers/world_book_provider.dart';
 import '../../../core/services/api/builtin_tools.dart';
 import '../../../core/services/api/chat_api_service.dart';
+import '../../../core/services/api/stream/stream_chunk.dart';
+import '../../../core/services/api/response_speed.dart';
 import '../../../core/services/api/providers/openai/responses_history.dart';
 import '../../../core/services/api/reasoning/reasoning_dialects.dart';
 import '../../../core/services/model_spec/model_spec_resolver.dart';
@@ -24,6 +34,7 @@ import '../../../core/services/chat/chat_service.dart';
 import '../../../core/services/chat/document_text_extractor.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../core/services/logging/context_logger.dart';
+import '../../../core/services/logging/context_log_models.dart';
 import '../../../core/services/skills/skills_service.dart';
 import '../../../core/services/workspace/workspace_runtime.dart';
 import '../../../core/services/mcp/mcp_tool_service.dart';
@@ -38,7 +49,9 @@ import 'ask_user_interaction_service.dart';
 import 'context_assembly.dart';
 import 'context_usage_service.dart';
 import 'message_builder_service.dart';
+import 'voice_conversation_prompt.dart';
 import 'tool_approval_service.dart';
+import 'local_tools_service.dart';
 import '../utils/model_display_helper.dart';
 
 /// Callback types for UI updates from MessageGenerationService
@@ -98,6 +111,7 @@ class PreparedGeneration {
   final List<String> lastUserImagePaths;
   final Object? contextUsageConfiguration;
   final int? contextUsageRevision;
+  final RequestImageContext? imageContext;
 
   PreparedGeneration({
     required this.apiMessages,
@@ -107,6 +121,7 @@ class PreparedGeneration {
     required this.lastUserImagePaths,
     this.contextUsageConfiguration,
     this.contextUsageRevision,
+    this.imageContext,
   });
 }
 
@@ -156,6 +171,9 @@ class MessageGenerationService {
   /// Packs system prompt, injections, history, and tool definitions without
   /// OCR, document extraction, or inline-image encoding.
   Future<UnprocessedRequestContext> assembleUnprocessedRequestContext({
+    bool? fixedContextStart,
+    DateTime? promptTime,
+    bool forceResponses = false,
     required List<ChatMessage> messages,
     required Map<String, int> versionSelections,
     required Conversation? currentConversation,
@@ -167,18 +185,9 @@ class MessageGenerationService {
     String? requiredAttachmentMessageId,
     bool syncWorkspaceAttachments = true,
     bool persistWorldBookActivation = true,
+    bool voiceConversation = false,
     void Function(int before, int after)? onWorldBookActivationPersisted,
   }) async {
-    final cfg = settings
-        .getProviderConfig(providerKey)
-        .forModelProtocol(modelId);
-    final kind = ProviderConfig.classify(
-      providerKey,
-      explicitType: cfg.providerType,
-    );
-    final includeToolMessages = switch (kind) {
-      ProviderKind.openai || ProviderKind.claude || ProviderKind.google => true,
-    };
     WorkspaceProvider? workspaceProvider;
     WorkspaceRuntimeProvider? runtimeProvider;
     ExternalMountsProvider? externalMounts;
@@ -188,19 +197,55 @@ class MessageGenerationService {
       externalMounts = contextProvider.read<ExternalMountsProvider?>();
     } catch (_) {}
 
+    var cfg = settings.getProviderConfig(providerKey).forModelProtocol(modelId);
+    final compression = currentConversation == null
+        ? settings.compressionDefaults
+        : await chatService.compressionConfig(
+            currentConversation.id,
+            settings.compressionDefaults,
+          );
+    if (forceResponses ||
+        (compression.nativeEnabled &&
+            compression.mode == AutoCompressionMode.auto) ||
+        messages.any((m) => NativeCompactionPayload.forMessage(m) != null)) {
+      cfg = nativeResponsesConfig(cfg);
+    }
+    final kind = ProviderConfig.classify(
+      providerKey,
+      explicitType: cfg.providerType,
+    );
+    final includeToolMessages = switch (kind) {
+      ProviderKind.openai || ProviderKind.claude || ProviderKind.google => true,
+    };
+    final usesClaudeHistory =
+        kind == ProviderKind.claude ||
+        (kind == ProviderKind.google &&
+            cfg.vertexAI == true &&
+            modelId.toLowerCase().startsWith('claude-'));
+
     final apiMessages = messageBuilderService.buildApiMessages(
       messages: messages,
       versionSelections: versionSelections,
       currentConversation: currentConversation,
-      includeToolMessages: includeToolMessages,
-      preserveToolTurns: kind == ProviderKind.openai,
-      claudeSource: kind == ProviderKind.claude
+      includeToolMessages: includeToolMessages && !voiceConversation,
+      // Claude replays its rounds from the native turn artifact instead.
+      preserveToolTurns: !usesClaudeHistory && !voiceConversation,
+      googleProviderId: kind == ProviderKind.google ? providerKey : null,
+      claudeSource: usesClaudeHistory
           ? (providerId: providerKey, modelId: modelId)
           : null,
       responsesScope: kind == ProviderKind.openai && cfg.useResponseApi == true
           ? responsesReplayScope(cfg, modelId)
           : null,
     );
+
+    if (voiceConversation) {
+      // Keep the shared chat and memory, without replaying old tool dumps or thoughts.
+      for (final message in apiMessages) {
+        message.remove('reasoning_content');
+        message.remove('reasoning_details');
+      }
+    }
 
     if (assistant != null && assistant.regexRules.isNotEmpty) {
       for (int i = 0; i < apiMessages.length; i++) {
@@ -222,12 +267,41 @@ class MessageGenerationService {
         : chatService.getConversation(currentConversation.id) ??
               currentConversation;
 
+    // Select real history before prompt injections can add synthetic user
+    // turns. World-book scanning and placement then see the selected context.
+    final hasFixedStart =
+        fixedContextStart ??
+        (currentConversation != null &&
+            ContextHistory.fixedStart(
+                  chatService.contextOperationsFor(currentConversation.id),
+                ) !=
+                null);
+    if (!hasFixedStart) {
+      messageBuilderService.applyContextLimit(apiMessages, assistant);
+    }
+
     messageBuilderService.injectSystemPrompt(
       apiMessages,
       assistant,
       modelId,
       conversation: promptConversation,
+      promptTime: promptTime,
     );
+    if (voiceConversation) {
+      final message = <String, dynamic>{
+        'role': 'system',
+        'content': voiceConversationPrompt,
+      };
+      ContextSegmentTags.replaceWithSingle(
+        message,
+        source: ContextSource.systemPrompt,
+        length: voiceConversationPrompt.length,
+      );
+      apiMessages.insert(
+        apiMessages.isNotEmpty && apiMessages.first['role'] == 'system' ? 1 : 0,
+        message,
+      );
+    }
     await messageBuilderService.injectMemoryAndRecentChats(
       apiMessages,
       assistant,
@@ -296,7 +370,6 @@ class MessageGenerationService {
           assistant,
           conversationId: currentConversation?.id,
           workspaceContext: workspaceContext,
-          attachments: workspaceAttachments,
         );
       }
     } catch (e) {
@@ -312,21 +385,39 @@ class MessageGenerationService {
       workspaceContext: workspaceContext,
     );
 
-    messageBuilderService.applyContextLimit(apiMessages, assistant);
-
     final mcpRouteSnapshot = generationController.captureMcpToolRoutes(
       assistant,
+      conversationId: currentConversation?.id,
     );
+    final toolModel = voiceConversation
+        ? resolveVoiceModel(
+            settings,
+            conversation: currentConversation,
+            assistant: assistant,
+            thinking: true,
+          )
+        : (providerKey: providerKey, modelId: modelId);
     final toolDefs = generationController.buildToolDefinitions(
       settings,
       assistant,
-      providerKey,
-      modelId,
-      hasBuiltInSearch,
+      toolModel.providerKey ?? providerKey,
+      toolModel.modelId ?? modelId,
+      voiceConversation ? false : hasBuiltInSearch,
       mcpRouteSnapshot: mcpRouteSnapshot,
       workspaceContext: workspaceContext,
       conversationId: currentConversation?.id,
     );
+    if ((!voiceConversation || settings.voicePhoneControlEnabled) &&
+        toolDefs.any(
+          (tool) =>
+              (tool['function'] as Map?)?['name'] ==
+              LocalToolNames.phoneControl,
+        )) {
+      apiMessages.insert(
+        apiMessages.isNotEmpty && apiMessages.first['role'] == 'system' ? 1 : 0,
+        {'role': 'system', 'content': phoneControlPrompt},
+      );
+    }
     return UnprocessedRequestContext(
       apiMessages: apiMessages,
       toolDefs: toolDefs,
@@ -339,10 +430,53 @@ class MessageGenerationService {
   }
 
   Future<ContextAssemblyPreview> previewContextAssembly({
+    bool? fixedContextStart,
+    DateTime? promptTime,
+    bool forceResponses = false,
     required String conversationId,
     required String providerKey,
     required String modelId,
     required String? assistantId,
+    List<ChatMessage>? messagesOverride,
+  }) => _contextAssembly(
+    fixedContextStart: fixedContextStart,
+    promptTime: promptTime,
+    forceResponses: forceResponses,
+    conversationId: conversationId,
+    providerKey: providerKey,
+    modelId: modelId,
+    assistantId: assistantId,
+    messagesOverride: messagesOverride,
+    persistWorldBookActivation: false,
+  );
+
+  Future<ContextAssemblyPreview> prepareCompressedContext({
+    bool? fixedContextStart,
+    required String conversationId,
+    required String providerKey,
+    required String modelId,
+    required String? assistantId,
+    List<ChatMessage>? messagesOverride,
+  }) => _contextAssembly(
+    fixedContextStart: fixedContextStart,
+    conversationId: conversationId,
+    providerKey: providerKey,
+    modelId: modelId,
+    assistantId: assistantId,
+    messagesOverride: messagesOverride,
+    persistWorldBookActivation: true,
+  );
+
+  Future<ContextAssemblyPreview> _contextAssembly({
+    bool? fixedContextStart,
+    DateTime? promptTime,
+    bool forceResponses = false,
+    required String conversationId,
+    required String providerKey,
+    required String modelId,
+    required String? assistantId,
+    List<ChatMessage>? messagesOverride,
+    required bool persistWorldBookActivation,
   }) async {
     final settings = contextProvider.read<SettingsProvider>();
     Assistant? assistant;
@@ -351,18 +485,28 @@ class MessageGenerationService {
       assistant = assistantId == null ? null : assistants.getById(assistantId);
     } catch (_) {}
     final conversation = chatService.getConversation(conversationId);
-    final messages = await chatService.loadMessages(conversationId);
+    final messages =
+        messagesOverride ??
+        await chatService.loadSelectedContextMessages(
+          conversationId,
+          limit: assistant?.limitContextMessages == true
+              ? assistant!.contextMessageSize
+              : 0x7fffffff,
+        );
     final packed = await assembleUnprocessedRequestContext(
+      fixedContextStart: fixedContextStart,
+      promptTime: promptTime,
+      forceResponses: forceResponses,
       messages: messages,
       versionSelections: chatService.getVersionSelections(conversationId),
-      currentConversation: conversation,
+      currentConversation: conversation?.copyWith(truncateIndex: -1),
       settings: settings,
       assistant: assistant,
       assistantId: assistantId,
       providerKey: providerKey,
       modelId: modelId,
       syncWorkspaceAttachments: false,
-      persistWorldBookActivation: false,
+      persistWorldBookActivation: persistWorldBookActivation,
     );
     // Reuse the send path to include the live memory snapshot and frozen user
     // prompts. Previewing must never freeze a draft, run OCR, or write extras.
@@ -377,7 +521,28 @@ class MessageGenerationService {
           .spec(packed.cfg, modelId)
           .supportsPdfInput,
     );
+    final imageContext =
+        ChatApiService.supportsOpenAIImagesApiRouting(packed.cfg, modelId) ||
+            shouldUseZhipuLayoutParsing(packed.cfg, modelId)
+        ? null
+        : await _imageContext(
+            conversationId,
+            messages,
+            packed,
+            settings,
+            modelId,
+          );
+    if (imageContext != null) {
+      await imageContext.prepareMessages(
+        packed.apiMessages,
+        const [],
+        parseMarkdownImages: settings.sendMarkdownImageLinksAsImages,
+        allowRemoteImages: imageContext.allowsRemoteUserImages,
+      );
+    }
+    final imagePreview = await imageContext?.preview();
     return ContextAssemblyPreview.fromApiMessages(
+      imageContext: imageContext,
       apiMessages: packed.apiMessages,
       mcpToolNames: {
         for (final tool in packed.toolDefs)
@@ -386,10 +551,75 @@ class MessageGenerationService {
               name,
       },
       tools: packed.toolDefs,
-      images: imageRefsFromApiMessages(
-        packed.apiMessages,
-        sourceMessages: messages,
+      images: imagePreview == null
+          ? imageRefsFromApiMessages(
+              packed.apiMessages,
+              sourceMessages: messages,
+            )
+          : [
+              for (final image in imagePreview)
+                if (image.included) const ContextImageRef(),
+            ],
+    );
+  }
+
+  Future<RequestImageContext> _imageContext(
+    String conversationId,
+    List<ChatMessage> messages,
+    UnprocessedRequestContext packed,
+    SettingsProvider settings,
+    String modelId,
+  ) async {
+    final cfg = packed.cfg;
+    final kind = ProviderConfig.classify(
+      cfg.id,
+      explicitType: cfg.providerType,
+    );
+    final original = await chatService.imageContextHistory(
+      conversationId,
+      throughMessageId: messages
+          .where((m) => !ContextOperation.isSummary(m))
+          .lastOrNull
+          ?.id,
+    );
+    final history =
+        chatService.chatRepositoryOrNull == null &&
+            !chatService.isTemporaryConversation(conversationId)
+        ? messages
+        : original;
+    final spec = ModelSpecResolver.instance.spec(cfg, modelId);
+    final remoteImages =
+        (kind == ProviderKind.openai && spec.remoteImageUrls) ||
+        (kind == ProviderKind.google &&
+            cfg.vertexAI == true &&
+            modelId.toLowerCase().startsWith('claude-'));
+    return RequestImageContext(
+      settings: await chatService.imageContextSettings(conversationId),
+      images: await RequestImageContext.collectHistory(
+        history,
+        parseMarkdownImages: settings.sendMarkdownImageLinksAsImages,
+        allowRemoteImages: remoteImages,
       ),
+      userTurns: RequestImageContext.userTurnsFor(history),
+      inlineRemoteUsers: kind == ProviderKind.google,
+      allowsRemoteUserImages: remoteImages,
+      omitUserImages: settings.ocrActive,
+      latestUserId: history
+          .where((m) => m.role == 'user' && !ContextOperation.isSummary(m))
+          .lastOrNull
+          ?.id,
+      budget: cfg.requestBudgetForModel(modelId),
+      historyBudget: cfg.defaultRequestBudget,
+      canImageInput: spec.supportsImageInput,
+      canRecall: packed.toolDefs.any(
+        (t) => (t['function'] as Map?)?['name'] == 'read_chat_image',
+      ),
+      viewImageUris:
+          packed.toolDefs.any(
+            (t) => (t['function'] as Map?)?['name'] == 'view_image',
+          )
+          ? {for (final file in packed.workspaceAttachments) file.sourceUri}
+          : {},
     );
   }
 
@@ -409,6 +639,7 @@ class MessageGenerationService {
     AskUserInteractionService? askUserService,
     String? processingMessageId,
     String? requiredAttachmentMessageId,
+    bool voiceConversation = false,
   }) async {
     var requestRevision = currentConversation == null
         ? null
@@ -449,6 +680,7 @@ class MessageGenerationService {
       providerKey: providerKey,
       modelId: modelId,
       requiredAttachmentMessageId: requiredAttachmentMessageId,
+      voiceConversation: voiceConversation,
       onWorldBookActivationPersisted: (before, after) {
         // Accept only this preparation's own write. A history edit before or
         // during persistence invalidates provenance and must not be rebased.
@@ -482,8 +714,7 @@ class MessageGenerationService {
               resolvedWorkspace.workspace.isToolEnabled(name as String);
         });
     final localAttachments = <String, AttachmentInfo>{
-      if (hasWorkspaceFileTools)
-        for (final file in workspaceAttachments) file.sourceUri: file,
+      for (final file in workspaceAttachments) file.sourceUri: file,
     };
     final indicatorMessageId =
         processingMessageId != null &&
@@ -495,10 +726,11 @@ class MessageGenerationService {
               sandboxDataFiles: sandboxDataFiles,
               nativePdfInput: nativePdfInput,
               workspaceAttachments: localAttachments,
+              useWorkspaceForDocuments: hasWorkspaceFileTools,
             )
         ? processingMessageId
         : null;
-    final List<String> lastUserImagePaths;
+    List<String> lastUserImagePaths;
     if (indicatorMessageId != null) {
       onFileProcessingStarted?.call(indicatorMessageId);
     }
@@ -513,6 +745,7 @@ class MessageGenerationService {
             sandboxDataFiles: sandboxDataFiles,
             nativePdfInput: nativePdfInput,
             workspaceAttachments: localAttachments,
+            useWorkspaceForDocuments: hasWorkspaceFileTools,
           );
     } on AttachmentRequiresWorkspace catch (e) {
       if (!contextProvider.mounted) rethrow;
@@ -528,7 +761,27 @@ class MessageGenerationService {
       }
     }
 
-    await messageBuilderService.inlineLocalImages(apiMessages);
+    RequestImageContext? imageContext;
+    if (currentConversation != null &&
+        !ChatApiService.supportsOpenAIImagesApiRouting(cfg, modelId) &&
+        !shouldUseZhipuLayoutParsing(cfg, modelId)) {
+      imageContext = await _imageContext(
+        currentConversation.id,
+        messages,
+        packed,
+        settings,
+        modelId,
+      );
+      lastUserImagePaths = await imageContext.prepareMessages(
+        apiMessages,
+        lastUserImagePaths,
+        parseMarkdownImages: settings.sendMarkdownImageLinksAsImages,
+        allowRemoteImages: imageContext.allowsRemoteUserImages,
+      );
+    } else {
+      await messageBuilderService.inlineLocalImages(apiMessages);
+    }
+
     if (ContextLogger.enabled) {
       final providerName = cfg.name.trim();
       ContextLogger.logPrepared(
@@ -561,7 +814,49 @@ class MessageGenerationService {
       lastUserImagePaths: lastUserImagePaths,
       contextUsageConfiguration: requestConfiguration,
       contextUsageRevision: requestRevision,
+      imageContext: imageContext,
     );
+  }
+
+  UiContextSubmission? _uiContext(ChatInputData input) {
+    final attachment = input.uiContext;
+    return attachment == null
+        ? null
+        : UiContextSubmission(
+            attachment,
+            omittedText: AppLocalizations.of(contextProvider)!.genuiChipOmitted,
+          );
+  }
+
+  /// Estimate the same frozen payload that sending would persist. The final
+  /// write still revalidates its source atomically; previews never save a draft
+  /// or substitute newer values from an interactive surface.
+  Future<List<MessagePart>> buildUserMessagePreviewParts(
+    ChatInputData input, {
+    required Assistant? assistant,
+  }) async {
+    final quoteMarker = input.quotes.isEmpty
+        ? null
+        : AppLocalizations.of(contextProvider)!.selectionQuoteMarker;
+    final uiContext = _uiContext(input);
+    final body = await buildPersistedUserMessageParts(
+      input,
+      assistant: assistant,
+    );
+    if (input.quotes.isNotEmpty && body.first is TextPart) {
+      body[0] = TextPart(
+        formatQuotedMessage(
+          (body.first as TextPart).text,
+          input.quotes,
+          quoteMarker: quoteMarker!,
+        ),
+      );
+    }
+    if (uiContext == null) return body;
+    final source = uiContext.attachment.source;
+    final current =
+        source != null && await chatService.isUiContextCurrent(source);
+    return uiContext.resolve(body, sourceIsCurrent: current);
   }
 
   /// Create user message from input data.
@@ -570,6 +865,7 @@ class MessageGenerationService {
     required ChatInputData input,
     required Assistant? assistant,
   }) async {
+    final uiContext = _uiContext(input);
     final parts = await MessageGenerationService.buildPersistedUserMessageParts(
       input,
       assistant: assistant,
@@ -578,6 +874,8 @@ class MessageGenerationService {
       conversationId: conversationId,
       role: 'user',
       parts: parts,
+      quotes: input.quotes,
+      uiContext: uiContext,
     );
   }
 
@@ -591,6 +889,7 @@ class MessageGenerationService {
     required String modelId,
     required String providerKey,
   }) async {
+    final uiContext = _uiContext(input);
     final userParts = await buildPersistedUserMessageParts(
       input,
       assistant: assistant,
@@ -600,6 +899,8 @@ class MessageGenerationService {
         conversationId: conversationId,
         role: 'user',
         parts: userParts,
+        quotes: input.quotes,
+        uiContext: uiContext,
       );
       final assistantMessage = await createAssistantPlaceholder(
         conversationId: conversationId,
@@ -615,9 +916,11 @@ class MessageGenerationService {
     final result = await chatService.beginSendGeneration(
       conversationId: conversationId,
       userParts: userParts,
+      quotes: input.quotes,
       modelId: modelId,
       providerId: providerKey,
       draftSubmission: input.draftSubmission,
+      uiContext: uiContext,
     );
     return (
       userMessage: result.userMessage!,
@@ -633,6 +936,7 @@ class MessageGenerationService {
     required String groupId,
     required int version,
     required bool truncateFuture,
+    String? expectedContextState,
   }) async {
     if (chatService.isTemporaryConversation(conversationId)) {
       final assistantMessage = await createAssistantPlaceholder(
@@ -645,6 +949,7 @@ class MessageGenerationService {
       return (assistantMessage: assistantMessage, runId: null);
     }
     final result = await chatService.beginRegeneration(
+      expectedContextState: expectedContextState,
       conversationId: conversationId,
       modelId: modelId,
       providerId: providerKey,
@@ -662,6 +967,7 @@ class MessageGenerationService {
     required String providerKey,
     required String anchorGroupId,
     required bool truncateFuture,
+    String? expectedContextState,
   }) async {
     if (chatService.isTemporaryConversation(conversationId)) {
       final assistantMessage = await createAssistantPlaceholder(
@@ -673,6 +979,7 @@ class MessageGenerationService {
       return (assistantMessage: assistantMessage, runId: null);
     }
     final result = await chatService.beginAssistantGeneration(
+      expectedContextState: expectedContextState,
       conversationId: conversationId,
       modelId: modelId,
       providerId: providerKey,
@@ -690,12 +997,19 @@ class MessageGenerationService {
     ChatInputData input, {
     required Assistant? assistant,
   }) async {
-    final processedUserText = applyAssistantRegexes(
-      input.text.trim(),
+    String transform(String text) => applyAssistantRegexes(
+      text,
       assistant: assistant,
       scope: AssistantRegexScope.user,
       target: AssistantRegexTransformTarget.persist,
     );
+    final processedUserText = input.quotes.isEmpty
+        ? transform(input.text.trim())
+        : input.text
+              .trim()
+              .split(quotePlaceholder)
+              .map(transform)
+              .join(quotePlaceholder);
 
     final parts = <MessagePart>[TextPart(processedUserText)];
     for (final path in input.imagePaths) {
@@ -789,32 +1103,50 @@ class MessageGenerationService {
     bool scheduled = false,
     bool scheduledNotify = true,
     bool scheduledPreview = true,
+    bool voiceConversation = false,
+    List<Map<String, dynamic>>? voiceTools,
+    ToolCallHandler? voiceToolHandler,
+    Stream<StreamChunk>? voiceDraft,
   }) {
     final bool ocrActive = settings.ocrActive;
 
     return stream_ctrl.GenerationContext(
       assistantMessage: assistantMessage,
+      imageContext: prepared.imageContext
+        ?..targetMessageId = assistantMessage.id,
       apiMessages: prepared.apiMessages,
       contextUsageConfiguration: prepared.contextUsageConfiguration,
       contextUsageRevision: prepared.contextUsageRevision,
-      userImagePaths: userImagePaths,
+      userImagePaths:
+          prepared.imageContext?.preparePaths(
+            userImagePaths,
+            allowRemoteImages: prepared.imageContext!.allowsRemoteUserImages,
+          ) ??
+          userImagePaths,
       allowImagesApiRouting: allowImagesApiRouting,
       providerKey: providerKey,
       modelId: modelId,
       assistant: assistant,
       settings: settings,
       config: settings.getProviderConfig(providerKey),
-      toolDefs: prepared.toolDefs,
-      onToolCall: prepared.onToolCall,
+      toolDefs: voiceTools ?? prepared.toolDefs,
+      onToolCall: voiceToolHandler ?? prepared.onToolCall,
       extraHeaders: buildConversationRequestHeaders(
         conversationId: assistantMessage.conversationId,
         customHeaders: generationController.buildCustomHeaders(assistant),
       ),
       extraBody: generationController.buildCustomBody(assistant),
+      serviceTier: ConversationResponseSpeed.requestTier(
+        chatService.getConversation(assistantMessage.conversationId),
+        settings.getProviderConfig(providerKey),
+        modelId,
+      ),
       supportsReasoning: supportsReasoning,
       enableReasoning: enableReasoning,
       streamOutput: assistant?.streamOutput ?? true,
       ocrActive: ocrActive,
+      voiceConversation: voiceConversation,
+      voiceDraft: voiceDraft,
       generateTitleOnFinish: generateTitleOnFinish,
       generationRunId: generationRunId,
       scheduled: scheduled,
@@ -829,11 +1161,18 @@ class MessageGenerationService {
     SettingsProvider settings,
     Assistant? assistant, {
     Conversation? conversation,
-  }) => resolveChatModel(
-    settings,
-    conversation: conversation,
-    assistant: assistant,
-  );
+    bool voiceConversation = false,
+  }) => voiceConversation
+      ? resolveVoiceModel(
+          settings,
+          conversation: conversation,
+          assistant: assistant,
+        )
+      : resolveChatModel(
+          settings,
+          conversation: conversation,
+          assistant: assistant,
+        );
 
   /// Calculate version info for regeneration.
   ({String? targetGroupId, int nextVersion, int lastKeep})
@@ -1062,6 +1401,7 @@ class MessageGenerationService {
       return WorkspaceToolContext.skillsOnly(
         skillsHostDir: skillsService.skillsDirectory.path,
         conversationId: conversation?.id,
+        assistantId: conversation?.assistantId,
       );
     } catch (_) {
       return null;

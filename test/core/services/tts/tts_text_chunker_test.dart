@@ -26,6 +26,42 @@ void main() {
       expect(chunks.last.startOffset, 90);
     });
 
+    test(
+      'keeps a multi-sentence Qwen3 paragraph in one request up to its cap',
+      () {
+        final paragraph = List.filled(50, '这是同一段的一句话。').join();
+        expect(paragraph.length, greaterThan(220));
+        expect(
+          TtsTextChunker.split(paragraph, maxChunkLength: 600).single.text,
+          paragraph,
+        );
+        final longParagraph = '$paragraph$paragraph';
+        final chunks = TtsTextChunker.split(longParagraph, maxChunkLength: 600);
+        expect(chunks.every((chunk) => chunk.text.length <= 600), isTrue);
+        expect(chunks.map((chunk) => chunk.text).join(), longParagraph);
+      },
+    );
+    test('punctuation and Unicode remain exact across normalized chunks', () {
+      const text = '-3.14 https://example.invalid 1,000.5 😀🧪 end.';
+      for (final limit in [4, 12, 220]) {
+        final chunks = TtsTextChunker.split(text, maxChunkLength: limit);
+        expect(chunks.map((c) => c.text).join(), text);
+        expect(chunks.every((c) => c.text.length <= limit), isTrue);
+        for (final chunk in chunks) {
+          expect(String.fromCharCodes(chunk.text.runes), chunk.text);
+          expect(
+            chunk.text.codeUnits.first,
+            isNot(inInclusiveRange(0xdc00, 0xdfff)),
+          );
+          expect(
+            chunk.text.codeUnits.last,
+            isNot(inInclusiveRange(0xd800, 0xdbff)),
+          );
+        }
+        expect(chunks.last.endOffset, text.length);
+      }
+    });
+
     test('returns no chunks for blank input', () {
       expect(TtsTextChunker.split('   \n\n  '), isEmpty);
     });

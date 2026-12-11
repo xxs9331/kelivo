@@ -284,7 +284,7 @@ class _FloatingPlayerSurface extends StatelessWidget {
                               _ToolIcon(
                                 tooltip: l10n.ttsFloatingRewind15Tooltip,
                                 icon: lucide.LucideIcons.rewind,
-                                onTap: tts.seekBackward,
+                                onTap: tts.canSeek ? tts.seekBackward : null,
                               ),
                               const SizedBox(width: 2),
                               _SpeedButton(
@@ -296,7 +296,7 @@ class _FloatingPlayerSurface extends StatelessWidget {
                               _ToolIcon(
                                 tooltip: l10n.ttsFloatingForward15Tooltip,
                                 icon: lucide.LucideIcons.fastForward,
-                                onTap: tts.seekForward,
+                                onTap: tts.canSeek ? tts.seekForward : null,
                               ),
                               if (tts.canSaveNetworkAudio) ...[
                                 const SizedBox(width: 2),
@@ -517,7 +517,7 @@ class _ToolIcon extends StatelessWidget {
 
   final String tooltip;
   final IconData icon;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -536,7 +536,7 @@ class _ToolIcon extends StatelessWidget {
           child: Icon(
             icon,
             size: 18,
-            color: cs.onSurface.withValues(alpha: 0.86),
+            color: cs.onSurface.withValues(alpha: onTap == null ? 0.35 : 0.86),
             semanticLabel: tooltip,
           ),
         ),

@@ -132,6 +132,10 @@ class DeviceLocalToolsHandler(private val context: Context) {
                         }
                     }
                 }
+                "editEnergyPanel" -> runAsync(result) { EnergyWidget.update(context, JSONObject(argsJson), manualText = true) }
+                "backgroundEnergyPage" -> result.success(activity.moveTaskToBack(true))
+                "getEnergyPanel" -> result.success(EnergyWidget.panel(context))
+                "updateEnergyWidget" -> runAsync(result) { EnergyWidget.update(context, JSONObject(argsJson)) }
                 "getScreenTime" -> handleScreenTime(argsJson, result)
                 "queryCalendar" -> withCalendarPermission(
                     arrayOf(Manifest.permission.READ_CALENDAR),

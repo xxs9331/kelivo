@@ -19,6 +19,13 @@ class _ControlledChatService extends ChatService {
 
   final Map<String, List<ChatMessage>> _messagesByConversation;
   final List<_PageRequest> pageRequests = <_PageRequest>[];
+  int _remoteRevision = 0;
+  @override
+  int get syncRevision => _remoteRevision;
+  void remoteChanged() {
+    _remoteRevision++;
+    notifyListeners();
+  }
 
   @override
   Future<LoadedTimelinePage?> loadTimelinePage(
@@ -141,6 +148,54 @@ void main() {
     tearDown(() {
       controller.dispose();
     });
+
+    test('late sync pages cannot replace newer remote history', () async {
+      final opened = controller.setCurrentConversationAndLoad(
+        service.getConversation('conv-a'),
+      );
+      service.completePage(service.pageRequests.single, [
+        _message('conv-a', 0),
+      ], startIndex: 0);
+      await opened;
+      service.remoteChanged();
+      final older = service.pageRequests.last;
+      service.remoteChanged();
+      final newer = service.pageRequests.last;
+      service.completePage(newer, [
+        _message('conv-a', 0),
+        _message('conv-a', 1),
+      ], startIndex: 0);
+      await Future<void>.delayed(Duration.zero);
+      service.completePage(older, [_message('conv-a', 0)], startIndex: 0);
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.messages.map((m) => m.id), [
+        'conv-a-message-0',
+        'conv-a-message-1',
+      ]);
+    });
+
+    test(
+      'sync during initial open clears loading and supersedes the old page',
+      () async {
+        final opened = controller.setCurrentConversationAndLoad(
+          service.getConversation('conv-a'),
+        );
+        final initial = service.pageRequests.single;
+        service.remoteChanged();
+        service.completePage(service.pageRequests.last, [
+          _message('conv-a', 0),
+          _message('conv-a', 1),
+        ], startIndex: 0);
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.isLoadingWindow, isFalse);
+        service.completePage(initial, [_message('conv-a', 0)], startIndex: 0);
+        await opened;
+        expect(controller.messages.map((m) => m.id), [
+          'conv-a-message-0',
+          'conv-a-message-1',
+        ]);
+      },
+    );
 
     test('switching clears the window synchronously and exposes loading', () {
       final conversation = service.getConversation('conv-a')!;

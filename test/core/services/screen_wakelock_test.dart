@@ -6,6 +6,46 @@ import 'package:Kelivo/core/services/screen_wakelock.dart';
 void main() {
   tearDown(ScreenWakelock.debugReset);
 
+  test('call keeps the screen awake with the generation setting disabled', () {
+    final calls = <bool>[];
+    ScreenWakelock.debugReset(platformApply: calls.add);
+    ScreenWakelock.setVoiceConversation(true);
+    ScreenWakelock.setEnabled(false);
+    ScreenWakelock.releaseNow();
+    expect(calls, [true]);
+    ScreenWakelock.reassert();
+    expect(calls, [true, true]);
+    ScreenWakelock.setVoiceConversation(false);
+    expect(calls, [true, true, false]);
+    expect(ScreenWakelock.debugHeld, isFalse);
+  });
+
+  test('ending a call retains another active generation holder', () {
+    final calls = <bool>[];
+    ScreenWakelock.debugReset(platformApply: calls.add);
+    ScreenWakelock.setEnabled(true);
+    ScreenWakelock.acquire();
+    ScreenWakelock.setVoiceConversation(true);
+    ScreenWakelock.setVoiceConversation(false);
+    expect(calls, [true]);
+    ScreenWakelock.releaseNow();
+    expect(calls, [true, false]);
+  });
+
+  test('a delayed generation release does not drop an active call', () {
+    fakeAsync((async) {
+      final calls = <bool>[];
+      ScreenWakelock.debugReset(platformApply: calls.add);
+      ScreenWakelock.setVoiceConversation(true);
+      ScreenWakelock.acquire();
+      ScreenWakelock.release();
+      async.elapse(const Duration(seconds: 10));
+      expect(calls, [true]);
+      ScreenWakelock.setVoiceConversation(false);
+      expect(calls, [true, false]);
+    });
+  });
+
   test('acquire twice then one release stays held; two releases debounce', () {
     fakeAsync((async) {
       final calls = <bool>[];

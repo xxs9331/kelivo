@@ -10,7 +10,7 @@ import 'package:Kelivo/core/providers/settings_provider.dart';
 import 'package:Kelivo/core/services/api/chat_api_service.dart';
 import 'package:Kelivo/core/services/chat/chat_service.dart';
 import 'package:Kelivo/core/services/sync/sync_api_client.dart';
-import 'package:Kelivo/core/services/sync/sync_engine.dart';
+import 'package:Kelivo/core/services/sync/server_chat_store.dart';
 import 'package:Kelivo/features/home/services/message_builder_service.dart';
 
 class _UnusedContext extends Fake implements BuildContext {}
@@ -35,28 +35,36 @@ void main() {
         'code': environment['KELIVO_DSH_PAIR_CODE'],
       },
     );
-    final api = SyncApiClient(
-      url,
-      deviceId: anonymous.deviceId,
-      token: claim['deviceToken'] as String,
-      allowLocalHttp: true,
-    );
-    addTearDown(api.close);
     final repository = ChatDatabaseRepository(
       AppDatabase(NativeDatabase.memory()),
     );
     addTearDown(repository.close);
     await repository.ensureReady();
-    await SyncEngine(
-      repository,
-      api,
-      serverId: claim['serverId'] as String,
-    ).sync();
+    final cache = await Directory.systemTemp.createTemp('kelivo_dsh_cache_');
+    addTearDown(() => cache.delete(recursive: true));
+    final store = ServerChatStore(
+      repository: repository,
+      directory: cache,
+      api: () => SyncApiClient(
+        url,
+        deviceId: anonymous.deviceId,
+        token: claim['deviceToken'] as String,
+        allowLocalHttp: true,
+      ),
+      serverId: () => claim['serverId'] as String,
+      active: () => true,
+      enabled: () => true,
+      loaded: Future.value(),
+      backup: () async {},
+      onChanged: () async {},
+      isBlocked: () => false,
+    );
+    repository.writeAuthority = store;
+    await store.refresh();
     final id = environment['KELIVO_DSH_CONVERSATION']!;
     final conversation = (await repository.getConversation(id))!;
-    final messages = await repository.getSelectedContextMessages(
+    final messages = await repository.getEffectiveContextMessages(
       id,
-      truncateIndex: conversation.truncateIndex,
       limit: 100,
     );
     final chat = ChatService(existingRepository: repository);

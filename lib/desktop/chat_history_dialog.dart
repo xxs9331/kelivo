@@ -7,6 +7,7 @@ import '../l10n/app_localizations.dart';
 import '../shared/animations/widgets.dart';
 import '../shared/widgets/snackbar.dart';
 import '../core/services/chat/chat_service.dart';
+import '../core/providers/assistant_provider.dart';
 import '../core/models/conversation.dart';
 import '../theme/app_font_weights.dart';
 import '../features/home/controllers/chat_actions.dart';
@@ -49,15 +50,14 @@ class _ChatHistoryDesktopDialogState extends State<_ChatHistoryDesktopDialog> {
     final l10n = AppLocalizations.of(context)!;
     final cs = Theme.of(context).colorScheme;
 
-    final chatService = context.watch<ChatService>();
+    context.select<ChatService, (bool, int)>(
+      (chat) => (chat.initialized, chat.conversationListRevision),
+    );
+    final chatService = context.read<ChatService>();
+    final assistants = context.watch<AssistantProvider>();
     final List<Conversation> all = chatService
         .getAllConversations()
-        .where(
-          (c) =>
-              widget.assistantId == null ||
-              c.assistantId == widget.assistantId ||
-              c.assistantId == null,
-        )
+        .where((c) => assistants.isConversationVisible(c, widget.assistantId))
         .toList();
 
     final q = _searchCtrl.text.trim().toLowerCase();

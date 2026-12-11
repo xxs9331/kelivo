@@ -1,15 +1,183 @@
 import 'dart:async';
-import 'dart:typed_data';
+import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import 'package:Kelivo/core/providers/asr_provider.dart';
 import 'package:Kelivo/core/services/asr/asr_audio_capture.dart';
 import 'package:Kelivo/core/services/asr/asr_service_options.dart';
 import 'package:Kelivo/core/services/asr/cloud_asr_service.dart';
 import 'package:Kelivo/core/services/asr/system_asr_service.dart';
+import 'package:Kelivo/core/services/asr/phone_voice_detector.dart';
 
 void main() {
+  test('permission check does not start the microphone', () async {
+    final capture = _FakeAudioCapture();
+    final provider = AsrProvider(audioCaptureFactory: () => capture);
+    addTearDown(provider.dispose);
+    expect(
+      await provider.requestVoicePermission(
+        DashScopeAsrOptions(apiKey: 'fixture'),
+      ),
+      isTrue,
+    );
+    expect(capture.startCalls, 0);
+    expect(provider.isActive, isFalse);
+  });
+  test('a stale VAD result cannot count as continuing speech', () async {
+    final capture = _FakeAudioCapture();
+    final detector = _FakeVoiceDetector()..speech = true;
+    final provider = AsrProvider(
+      audioCaptureFactory: () => capture,
+      voiceDetectorFactory: (_) async => detector,
+    );
+    addTearDown(provider.dispose);
+    await provider.start(
+      DashScopeAsrOptions(apiKey: 'fixture'),
+      voiceConversation: true,
+      standby: true,
+    );
+    capture.add(_pcm16(6000));
+    await Future<void>.delayed(Duration.zero);
+    expect(provider.isVoiceDetected, isTrue);
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    expect(provider.isVoiceDetected, isFalse);
+  });
+  test(
+    'phone standby is bounded and preserves the first syllables when activated',
+    () async {
+      final capture = _FakeAudioCapture();
+      final detector = _FakeVoiceDetector();
+      final cloud = _FakeCloudSession(finalTranscript: '别说了，我要换个问题');
+      var connections = 0;
+      final provider = AsrProvider(
+        audioCaptureFactory: () => capture,
+        voiceDetectorFactory: (_) async => detector,
+        cloudSessionStarter: (_) async {
+          connections++;
+          return cloud;
+        },
+      );
+      addTearDown(provider.dispose);
+      await provider.start(
+        DashScopeAsrOptions(apiKey: 'fixture', sampleRate: 16000),
+        voiceConversation: true,
+        standby: true,
+      );
+      final previous = Uint8List(80000);
+      capture.add(previous);
+      final beginning = Uint8List.fromList([3, 0, 4, 0, 5, 0, 6, 0]);
+      capture.add(beginning);
+      await Future<void>.delayed(Duration.zero);
+      expect(connections, 0);
+      expect(provider.isStandby, isTrue);
+      detector.speech = true;
+      capture.add(Uint8List.fromList([7, 0]));
+      await Future<void>.delayed(Duration.zero);
+      expect(provider.isVoiceDetected, isTrue);
+      await provider.activateStandby();
+      expect(connections, 1);
+      expect(cloud.receivedAudio.single.length, 51200);
+      expect(cloud.receivedAudio.single.sublist(51190), [...beginning, 7, 0]);
+      final continuation = Uint8List.fromList([8, 0]);
+      capture.add(continuation);
+      await Future<void>.delayed(Duration.zero);
+      expect(await provider.finish(), '别说了，我要换个问题');
+      expect(cloud.receivedAudio.last, continuation);
+      expect(capture.startCalls, 1);
+      expect(detector.disposed, isTrue);
+    },
+  );
+
+  test(
+    'speech arriving while recognition connects is replayed once, in order',
+    () async {
+      final capture = _FakeAudioCapture();
+      final cloud = _FakeCloudSession(finalTranscript: 'full');
+      final ready = Completer<CloudAsrSession>();
+      final provider = AsrProvider(
+        audioCaptureFactory: () => capture,
+        voiceDetectorFactory: (_) async => _FakeVoiceDetector(),
+        cloudSessionStarter: (_) => ready.future,
+      );
+      addTearDown(provider.dispose);
+      await provider.start(
+        DashScopeAsrOptions(apiKey: 'fixture'),
+        voiceConversation: true,
+        standby: true,
+      );
+      capture.add(Uint8List.fromList([1, 0]));
+      await Future<void>.delayed(Duration.zero);
+      final activated = provider.activateStandby();
+      capture.add(Uint8List.fromList([2, 0]));
+      await Future<void>.delayed(Duration.zero);
+      ready.complete(cloud);
+      await activated;
+      capture.add(Uint8List.fromList([3, 0]));
+      await Future<void>.delayed(Duration.zero);
+      await provider.finish();
+      expect(cloud.receivedAudio.expand((e) => e), [1, 0, 2, 0, 3, 0]);
+    },
+  );
+
+  test(
+    'ending standby before recognition connects cancels the late connection',
+    () async {
+      final capture = _FakeAudioCapture();
+      final cloud = _FakeCloudSession(finalTranscript: 'late');
+      final ready = Completer<CloudAsrSession>();
+      final provider = AsrProvider(
+        audioCaptureFactory: () => capture,
+        voiceDetectorFactory: (_) async => _FakeVoiceDetector(),
+        cloudSessionStarter: (_) => ready.future,
+      );
+      addTearDown(provider.dispose);
+      await provider.start(
+        DashScopeAsrOptions(apiKey: 'fixture'),
+        voiceConversation: true,
+        standby: true,
+      );
+      final activated = provider.activateStandby();
+      await provider.cancel();
+      ready.complete(cloud);
+      await activated;
+      expect(cloud.cancelled, isTrue);
+      expect(provider.isActive, isFalse);
+      expect(provider.transcript, isEmpty);
+    },
+  );
+
+  test('finishing waits for recognition that is still connecting', () async {
+    final capture = _FakeAudioCapture();
+    final cloud = _FakeCloudSession(finalTranscript: '完整的话');
+    final ready = Completer<CloudAsrSession>();
+    final provider = AsrProvider(
+      audioCaptureFactory: () => capture,
+      voiceDetectorFactory: (_) async => _FakeVoiceDetector(),
+      cloudSessionStarter: (_) => ready.future,
+    );
+    addTearDown(provider.dispose);
+    await provider.start(
+      DashScopeAsrOptions(apiKey: 'fixture'),
+      voiceConversation: true,
+      standby: true,
+    );
+    capture.add(Uint8List.fromList([1, 0]));
+    await Future<void>.delayed(Duration.zero);
+    final activation = provider.activateStandby();
+    final repeatedActivation = provider.activateStandby();
+    final finishing = provider.finish();
+    ready.complete(cloud);
+    await activation;
+    await repeatedActivation;
+    expect(await finishing, '完整的话');
+    expect(cloud.receivedAudio.expand((e) => e), [1, 0]);
+    expect(capture.startCalls, 1);
+  });
+
   test('unconfigured and unavailable local services stay hidden', () async {
     final provider = AsrProvider(
       localModelInstalledChecker: (_) async => false,
@@ -82,6 +250,147 @@ void main() {
       expect(provider.state, AsrSessionState.idle);
     });
   }
+
+  for (final kind in [
+    AsrServiceKind.groq,
+    AsrServiceKind.mistral,
+    AsrServiceKind.elevenLabs,
+  ]) {
+    test(
+      '${kind.name} records, uploads and returns a final transcription',
+      () async {
+        final capture = _FakeAudioCapture();
+        var requestCount = 0;
+        final cloud = CloudAsrService(
+          httpClient: MockClient((request) async {
+            requestCount++;
+            expect(
+              request.url.path,
+              endsWith(
+                kind == AsrServiceKind.elevenLabs
+                    ? '/speech-to-text'
+                    : '/audio/transcriptions',
+              ),
+            );
+            return http.Response.bytes(utf8.encode('{"text":"语音输入"}'), 200);
+          }),
+        );
+        final provider = AsrProvider(
+          audioCaptureFactory: () => capture,
+          cloudSessionStarter: cloud.startSession,
+        );
+        addTearDown(provider.dispose);
+        final options = AudioTranscriptionAsrOptions(
+          kind: kind,
+          apiKey: 'key',
+          sampleRate: 8000,
+        );
+        expect(provider.canUse(options), isTrue);
+        await provider.start(options);
+        expect(provider.state, AsrSessionState.listening);
+        expect(capture.sampleRate, 8000);
+        capture.add(_pcm16(6000));
+        expect(await provider.finish(), '语音输入');
+        expect(requestCount, 1);
+        expect(capture.stopped, isTrue);
+        expect(provider.state, AsrSessionState.idle);
+      },
+    );
+  }
+
+  test(
+    'Qwen Token Plan records and returns HTTP transcription to the composer',
+    () async {
+      final capture = _FakeAudioCapture();
+      final cloud = CloudAsrService(
+        httpClient: MockClient((request) async {
+          expect(
+            request.url.host,
+            'token-plan.ap-southeast-1.maas.aliyuncs.com',
+          );
+          final body = jsonDecode(request.body) as Map;
+          expect(body['model'], 'qwen-audio-3.0-asr-flash');
+          return http.Response.bytes(
+            utf8.encode('{"output":{"text":"语音输入"}}'),
+            200,
+          );
+        }),
+      );
+      final provider = AsrProvider(
+        audioCaptureFactory: () => capture,
+        cloudSessionStarter: cloud.startSession,
+      );
+      addTearDown(provider.dispose);
+      final options = QwenAudioAsrOptions(
+        apiKey: 'key',
+        workspaceId: 'token-plan',
+        region: 'ap-southeast-1',
+        mode: QwenAudioAsrMode.transcription,
+      );
+      expect(provider.canUse(options), isTrue);
+      await provider.start(options);
+      expect(provider.state, AsrSessionState.listening);
+      capture.add(_pcm16(6000));
+      expect(await provider.finish(), '语音输入');
+      expect(provider.state, AsrSessionState.idle);
+      expect(capture.stopped, isTrue);
+    },
+  );
+
+  test('Groq finishes native resampled audio with a sub-10ms tail', () async {
+    final capture = _FakeAudioCapture();
+    final uploadedSamples = <int>[];
+    late Uint8List lastPcm;
+    final cloud = CloudAsrService(
+      httpClient: MockClient((request) async {
+        final start = latin1.decode(request.bodyBytes).indexOf('RIFF');
+        final bytes = ByteData.sublistView(
+          request.bodyBytes,
+          start,
+        ).getUint32(40, Endian.little);
+        uploadedSamples.add(bytes ~/ 2);
+        lastPcm = Uint8List.sublistView(
+          request.bodyBytes,
+          start + 44,
+          start + 44 + bytes,
+        );
+        if (bytes < 320) {
+          return http.Response(
+            '{"error":{"message":"audio file is too short"}}',
+            400,
+          );
+        }
+        return http.Response(
+          jsonEncode({'text': 'part-${uploadedSamples.length}'}),
+          200,
+        );
+      }),
+    );
+    final provider = AsrProvider(
+      audioCaptureFactory: () => capture,
+      cloudSessionStarter: cloud.startSession,
+    );
+    addTearDown(provider.dispose);
+    await provider.start(
+      AudioTranscriptionAsrOptions(
+        kind: AsrServiceKind.groq,
+        apiKey: 'test-key',
+      ),
+    );
+    // record_macos AVAudioConverter: 48kHz input, 4096-frame taps,
+    // 16kHz PCM16 output. After 1055 taps, 3 x 30s leaves a 64-sample tail.
+    capture.add(Uint8List(1354 * 2)..fillRange(0, 1354 * 2, 1));
+    for (var index = 1; index < 1055; index++) {
+      capture.add(Uint8List(1365 * 2)..fillRange(0, 1365 * 2, 1));
+    }
+
+    expect(await provider.finish(), 'part-1 part-2 part-3 part-4');
+    expect(uploadedSamples, [480000, 480000, 480000, 160]);
+    expect(lastPcm.take(128), everyElement(1));
+    expect(lastPcm.skip(128), everyElement(0));
+    expect(provider.state, AsrSessionState.idle);
+    expect(capture.stopped, isTrue);
+  });
 
   test('captures audio at each cloud provider sample rate', () async {
     final captures = <_FakeAudioCapture>[];
@@ -488,6 +797,51 @@ void main() {
     },
   );
 
+  test('blank final keeps only the current system transcript', () async {
+    final backend = _FakeSystemAsrBackend()..initialization.complete(true);
+    final provider = AsrProvider(
+      systemService: SystemAsrService(backend: backend),
+    );
+    addTearDown(provider.dispose);
+    final options = SystemAsrOptions();
+
+    await provider.start(options);
+    backend.emitTranscript('partial transcript', false);
+    backend.emitTranscript('  ', true);
+    expect(provider.isTranscriptFinal, isTrue);
+    backend.emitStatus('done');
+    expect(provider.transcript, 'partial transcript');
+
+    await provider.start(options);
+    backend.emitTranscript('  ', true);
+    backend.emitStatus('done');
+    expect(provider.transcript, isEmpty);
+  });
+
+  test(
+    'hands-free Android RMS silence leaves the turn timer free to finish',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final backend = _FakeSystemAsrBackend()..initialization.complete(true);
+      final provider = AsrProvider(
+        systemService: SystemAsrService(backend: backend),
+      );
+      addTearDown(provider.dispose);
+      await provider.start(
+        SystemAsrOptions(),
+        silenceTimeout: const Duration(milliseconds: 800),
+      );
+      expect(backend.listenLimit, isNull);
+      backend.emitLevel(6);
+      expect(provider.isVoiceDetected, isTrue);
+      for (final quiet in [0.0, -2.0]) {
+        backend.emitLevel(quiet);
+        expect(provider.isVoiceDetected, isFalse);
+      }
+    },
+  );
+
   test('system final waits for native done before becoming idle', () async {
     final backend = _FakeSystemAsrBackend();
     backend.initialization.complete(true);
@@ -501,6 +855,7 @@ void main() {
     backend.emitTranscript('final transcript', true);
 
     expect(provider.transcript, 'final transcript');
+    expect(provider.isTranscriptFinal, isTrue);
     expect(provider.state, AsrSessionState.listening);
     expect(provider.activeService, same(options));
     await expectLater(provider.start(options), throwsStateError);
@@ -511,6 +866,7 @@ void main() {
     expect(provider.activeService, isNull);
     await provider.start(options);
     expect(provider.state, AsrSessionState.listening);
+    expect(provider.isTranscriptFinal, isFalse);
   });
 
   test(
@@ -556,6 +912,17 @@ Uint8List _pcm16(int value) {
     data.setInt16(offset, value, Endian.little);
   }
   return result;
+}
+
+class _FakeVoiceDetector implements PhoneVoiceDetector {
+  bool speech = false;
+  bool disposed = false;
+  @override
+  bool accept(Uint8List pcm16) => speech;
+  @override
+  void dispose() {
+    disposed = true;
+  }
 }
 
 final class _FakeAudioCapture implements AsrAudioCapture {
@@ -642,6 +1009,8 @@ final class _FakeSystemAsrBackend implements SystemAsrBackend {
   final Completer<bool> initialization = Completer<bool>();
   int initializeCalls = 0;
   int cancelCalls = 0;
+  late SystemAsrSoundLevelCallback emitLevel;
+  Duration? listenLimit;
   SystemAsrTranscriptCallback? _onTranscript;
   void Function(String status)? _onStatus;
 
@@ -671,11 +1040,13 @@ final class _FakeSystemAsrBackend implements SystemAsrBackend {
   @override
   Future<void> listen({
     required String? localeId,
-    required Duration listenFor,
+    required Duration? listenFor,
     required Duration pauseFor,
     required SystemAsrTranscriptCallback onTranscript,
     required SystemAsrSoundLevelCallback onSoundLevel,
   }) async {
+    emitLevel = onSoundLevel;
+    listenLimit = listenFor;
     _onTranscript = onTranscript;
   }
 

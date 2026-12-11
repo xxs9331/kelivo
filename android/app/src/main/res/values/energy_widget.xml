@@ -1,0 +1,30 @@
+<resources>
+    <string name="energy_widget_name">Kelivo Energy</string>
+    <string name="energy_pending">Unrated</string>
+    <string name="energy_grade">Grade %1$s</string>
+    <string name="energy_appearance">Widget appearance</string>
+    <string name="energy_text_color">Text color</string>
+    <string name="energy_bg_color">Background color</string>
+    <string name="energy_opacity">Background opacity</string>
+    <string name="energy_save">Save</string>
+    <string name="energy_bad_color">Enter a color as #RRGGBB</string>
+    <string name="energy_preview">Energy 78 · B</string>
+    <string name="energy_score_size">Score size (sp)</string>
+    <string name="energy_grade_size">Grade size (sp)</string>
+    <string name="energy_hint_size">Reminder size (sp)</string>
+    <string name="energy_white">White</string>
+    <string name="energy_black">Black</string>
+    <string name="energy_pick">Pick color</string>
+    <string name="energy_red">Red</string>
+    <string name="energy_green">Green</string>
+    <string name="energy_blue">Blue</string>
+    <string name="energy_bad_size">Enter %1$d–%2$d sp</string>
+    <string name="energy_hint_example">19:00 meeting</string>
+    <string name="energy_advice_example">Review the agenda</string>
+    <item type="id" name="energy_edit_score_size"/>
+    <item type="id" name="energy_edit_grade_size"/>
+    <item type="id" name="energy_edit_hint_size"/>
+    <item type="id" name="energy_edit_text_color"/>
+    <item type="id" name="energy_edit_background_color"/>
+    <item type="id" name="energy_edit_opacity"/>
+</resources>

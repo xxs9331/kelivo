@@ -16,8 +16,9 @@ class ScheduledTaskReceiver : BroadcastReceiver() {
                 Intent.ACTION_MY_PACKAGE_REPLACED, Intent.ACTION_TIME_CHANGED,
                 Intent.ACTION_TIMEZONE_CHANGED,
                 android.app.AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED)) {
-            // Reboot/time changes rearm future occurrences, never replay missed work.
-            scheduler.rescheduleAll()
+            // Clock changes may invalidate the previously stored local occurrence.
+            scheduler.rescheduleAll(recoverToday = intent.action == Intent.ACTION_MY_PACKAGE_REPLACED ||
+                intent.action == Intent.ACTION_BOOT_COMPLETED)
         }
     }
 }

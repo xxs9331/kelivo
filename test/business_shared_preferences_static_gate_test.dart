@@ -13,6 +13,10 @@ void main() {
         // Sync tokens are device-local; the business store would export them.
         'lib/core/providers/sync_provider.dart',
         'lib/core/services/model_catalog/model_catalog_service.dart',
+        // Discovered server capabilities are a device-local cache.
+        'lib/core/services/model_spec/ollama_model_service.dart',
+        // Cold-start configuration staging checks the same device-local sync identity.
+        'lib/core/services/sync/sync_configuration.dart',
         'lib/desktop/window_size_manager.dart',
         'lib/features/migration/hive_to_sqlite_migration_service.dart',
         'lib/main.dart',

@@ -1,0 +1,24 @@
+<resources>
+    <string name="energy_widget_name">Kelivo 精力</string>
+    <string name="energy_pending">待评估</string>
+    <string name="energy_grade">%1$s档</string>
+    <string name="energy_appearance">组件外观</string>
+    <string name="energy_text_color">字体颜色</string>
+    <string name="energy_bg_color">背景颜色</string>
+    <string name="energy_opacity">背景不透明度</string>
+    <string name="energy_save">保存</string>
+    <string name="energy_bad_color">请输入 #RRGGBB 格式的颜色</string>
+    <string name="energy_preview">精力 78 · B档</string>
+    <string name="energy_score_size">分数字号（sp）</string>
+    <string name="energy_grade_size">档位字号（sp）</string>
+    <string name="energy_hint_size">提示字号（sp）</string>
+    <string name="energy_white">白色</string>
+    <string name="energy_black">黑色</string>
+    <string name="energy_pick">选色</string>
+    <string name="energy_red">红</string>
+    <string name="energy_green">绿</string>
+    <string name="energy_blue">蓝</string>
+    <string name="energy_bad_size">请输入 %1$d 到 %2$d sp</string>
+    <string name="energy_hint_example">19:00 支部开会</string>
+    <string name="energy_advice_example">先看议程</string>
+</resources>

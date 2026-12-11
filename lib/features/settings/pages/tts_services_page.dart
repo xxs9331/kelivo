@@ -1,3 +1,6 @@
+import '../../model/widgets/model_select_sheet.dart';
+import 'package:flutter/foundation.dart';
+import '../../home/widgets/omni_call_view.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/providers/settings_provider.dart';
@@ -217,6 +220,75 @@ class TtsServicesPage extends StatelessWidget {
                       ),
                     ),
                     const AsrServicesSection(),
+                    if (defaultTargetPlatform == TargetPlatform.android)
+                      SliverToBoxAdapter(
+                        child: Column(
+                          children: [
+                            SwitchListTile(
+                              title: Text(l10n.voiceConversationStart),
+                              subtitle: const Text(
+                                'Qwen Realtime · Token Plan',
+                              ),
+                              value: sp.realtimeVoice ?? false,
+                              onChanged: sp.setRealtimeVoice,
+                            ),
+                            ListTile(
+                              title: Text(l10n.voiceConversationFastModel),
+                              subtitle: Text(
+                                sp.voiceConversationModel?.modelId ??
+                                    l10n.voiceConversationFollowChat,
+                              ),
+                              trailing: const Icon(Lucide.ChevronRight),
+                              onTap: () async {
+                                final current = sp.voiceConversationModel;
+                                final model = await showModelSelector(
+                                  context,
+                                  initialProviderKey: current?.providerKey,
+                                  initialModelId: current?.modelId,
+                                  allowInherit: true,
+                                  inheritLabel:
+                                      l10n.voiceConversationFollowChat,
+                                );
+                                if (model != null && context.mounted) {
+                                  await sp.setVoiceModel(
+                                    thinking: false,
+                                    providerKey: model.isInherit
+                                        ? null
+                                        : model.providerKey,
+                                    modelId: model.isInherit
+                                        ? null
+                                        : model.modelId,
+                                  );
+                                  await sp.setRealtimeVoice(false);
+                                }
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                    if (defaultTargetPlatform == TargetPlatform.android)
+                      SliverToBoxAdapter(
+                        child: ListTile(
+                          leading: const Icon(Lucide.AudioLines),
+                          title: const Text('Token Plan · Qwen Realtime'),
+                          subtitle: Text(l10n.voiceConversationSettings),
+                          trailing: const Icon(Lucide.ChevronRight),
+                          onTap: () async {
+                            final config = await sp.resolveOmniCallProfile();
+                            if (!context.mounted) return;
+                            final saved = await showDialog<Object>(
+                              context: context,
+                              builder: (_) => OmniProfileDialog(
+                                profile: config.profile,
+                                sourceId: config.sourceId,
+                                sources: config.sources,
+                                hasOverride: config.hasOverride,
+                              ),
+                            );
+                            if (saved != null) await sp.setRealtimeVoice(true);
+                          },
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -882,6 +954,7 @@ class _NetworkTtsEditorPageState extends State<_NetworkTtsEditorPage> {
   late final TextEditingController _latencyCtl;
   late bool _subtitleEnable;
   late bool _stream;
+  late bool _useRealtime;
   late bool _optimizeTextPreview;
 
   bool get _isMimoVoiceDesign =>
@@ -1002,6 +1075,7 @@ class _NetworkTtsEditorPageState extends State<_NetworkTtsEditorPage> {
         ? initial.subtitleEnable
         : false;
     _stream = initial is MimoTtsOptions ? initial.stream : true;
+    _useRealtime = initial is QwenTtsOptions ? initial.useRealtime : true;
     _optimizeTextPreview = initial is MimoTtsOptions
         ? initial.optimizeTextPreview
         : false;
@@ -1230,6 +1304,19 @@ class _NetworkTtsEditorPageState extends State<_NetworkTtsEditorPage> {
                           ),
                         ],
                         if (_kind == NetworkTtsKind.qwen) ...[
+                          _TtsEditorSwitchField(
+                            label: l10n.ttsContinuousVoice,
+                            value: _useRealtime,
+                            onChanged: (value) =>
+                                setState(() => _useRealtime = value),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 6,
+                            ),
+                            child: Text(l10n.ttsContinuousVoiceHint),
+                          ),
                           _TtsEditorTextField(
                             label: l10n.ttsServicesFieldLanguageTypeLabel,
                             controller: _languageTypeCtl,
@@ -1514,6 +1601,7 @@ class _NetworkTtsEditorPageState extends State<_NetworkTtsEditorPage> {
     _latencyCtl.text = 'normal';
     _subtitleEnable = false;
     _stream = true;
+    _useRealtime = true;
     _optimizeTextPreview = false;
     if (mounted) setState(() {});
   }
@@ -1592,6 +1680,7 @@ class _NetworkTtsEditorPageState extends State<_NetworkTtsEditorPage> {
         );
       case NetworkTtsKind.qwen:
         return QwenTtsOptions(
+          useRealtime: _useRealtime,
           id: initial?.id,
           enabled: true,
           name: name,

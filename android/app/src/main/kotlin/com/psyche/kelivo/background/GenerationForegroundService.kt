@@ -2,17 +2,20 @@ package com.psyche.kelivo.background
 
 import android.app.Service
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import com.psyche.kelivo.KelivoApplication
 
 class GenerationForegroundService : Service() {
-    companion object { const val STOP = "kelivo.background.STOP" }
+    companion object {
+        const val STOP = "kelivo.background.STOP"
+        const val STOP_VOICE = "kelivo.background.STOP_VOICE"
+    }
     private val runtime get() = (application as KelivoApplication).backgroundRuntime
     private var wakeLock: PowerManager.WakeLock? = null
     private var stopping = false
+    private var foregroundTypes = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -23,9 +26,14 @@ class GenerationForegroundService : Service() {
         // startForeground deadline before stopping the now-unneeded service.
         try {
             if (Build.VERSION.SDK_INT >= 29) startForeground(
-                BackgroundRuntime.NOTIFICATION_ID, runtime.buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                BackgroundRuntime.NOTIFICATION_ID, runtime.buildNotification(), runtime.foregroundServiceTypes().also { foregroundTypes = it })
             else startForeground(BackgroundRuntime.NOTIFICATION_ID, runtime.buildNotification())
             runtime.serviceStarted(this)
+            runtime.voiceServiceReady()
+            if (intent?.action == STOP_VOICE) {
+                runtime.endVoiceConversation()
+                (application as KelivoApplication).pcmTtsPlayer?.interruptCall()
+            }
             if (intent?.action == STOP) runtime.stopTasks()
             else if (!runtime.shouldRunService()) stopGenerationService()
             else {
@@ -47,8 +55,21 @@ class GenerationForegroundService : Service() {
 
     fun refresh() {
         if (stopping) return
-        val manager = getSystemService(android.app.NotificationManager::class.java)
-        manager.notify(BackgroundRuntime.NOTIFICATION_ID, runtime.buildNotification())
+        try {
+            val types = runtime.foregroundServiceTypes()
+            if (Build.VERSION.SDK_INT >= 29 && types != foregroundTypes) {
+                startForeground(BackgroundRuntime.NOTIFICATION_ID, runtime.buildNotification(), types)
+                foregroundTypes = types
+            } else {
+                getSystemService(android.app.NotificationManager::class.java)
+                    .notify(BackgroundRuntime.NOTIFICATION_ID, runtime.buildNotification())
+            }
+            acquireWakeLock()
+            runtime.voiceServiceReady()
+        } catch (error: RuntimeException) {
+            runtime.serviceFailed("foreground_service_failed: ${error.message}")
+            stopGenerationService()
+        }
     }
 
     @android.annotation.SuppressLint("WakelockTimeout")

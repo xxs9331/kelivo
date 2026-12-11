@@ -1,6 +1,21 @@
+import '../../../core/models/image_context.dart';
+import '../../chat/utils/image_context_budget_error.dart';
+import 'dart:math' as math;
+import '../../../core/models/native_compaction.dart';
+import '../../../core/services/api/native_compaction_context.dart';
+import '../../../core/services/chat/chat_context_reader.dart';
+import '../../../core/models/model_spec.dart';
+import '../../../core/models/compression_config.dart';
+import '../../../core/services/api/request_history_context.dart';
+import '../../../core/services/api/request_image_context.dart';
+import '../../../core/services/api/request_token_estimate.dart';
+import '../../../core/services/model_spec/model_spec_resolver.dart';
+import '../../../core/models/context_operation.dart';
+import '../../../core/models/context_compression_task.dart';
 import '../../../core/services/auth/provider_oauth_service.dart';
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'package:flutter/widgets.dart';
 import 'package:provider/provider.dart';
 import '../../../core/database/generation_run.dart';
@@ -13,6 +28,7 @@ import '../../../utils/sandbox_path_resolver.dart';
 import '../../../core/models/conversation.dart';
 import '../../../core/providers/assistant_provider.dart';
 import '../../../core/providers/settings_provider.dart';
+import '../../../core/providers/tts_provider.dart';
 import '../../../core/models/reasoning_request.dart';
 import '../../../core/services/api/chat_api_service.dart';
 import '../../../core/services/api/providers/openai/responses_history.dart';
@@ -29,15 +45,19 @@ import '../../../l10n/app_localizations.dart';
 import '../../../utils/assistant_regex.dart';
 import '../../../core/models/assistant_regex.dart';
 import '../services/ask_user_interaction_service.dart';
+import '../services/assistant_tool_history.dart';
 import '../../chat/utils/thinking_tag_parser.dart';
 import '../services/context_usage_service.dart';
 import '../services/message_generation_service.dart';
 import '../services/tool_approval_service.dart';
+import '../services/voice_call_runtime.dart';
+import '../utils/model_display_helper.dart';
 import 'active_streaming_message_store.dart';
 import 'chat_controller.dart';
 import 'generation_controller.dart';
 import 'home_view_model.dart';
 import 'latest_wins_checkpoint_writer.dart';
+import '../../../core/models/tool_event_snapshot.dart';
 import 'stream_controller.dart' as stream_ctrl;
 
 final class _BarrierStreamSubscription<T> implements StreamSubscription<T> {
@@ -180,6 +200,173 @@ class ChatActions {
   }) : _background =
            backgroundCoordinator ?? MobileBackgroundCoordinator.instance {
     _current = this;
+    final voice = contextProvider.read<VoiceCallRuntime?>();
+    voice?.prepare = _prepareVoiceContext;
+    voice?.persist = _persistVoiceResult;
+    voice?.persistTranscript = (id, role, text, model) async {
+      if (chatService.getConversation(id) == null) {
+        throw StateError('voice_conversation_missing');
+      }
+      final message = await chatService.addMessage(
+        conversationId: id,
+        role: role,
+        content: text,
+        modelId: role == 'assistant' ? model : null,
+        providerId: role == 'assistant' ? 'dashscope' : null,
+      );
+      if (chatController.currentConversation?.id == id &&
+          await chatController.appendPersistedTailMessage(message)) {
+        onMessagesChanged?.call();
+      }
+    };
+  }
+
+  Future<VoiceRequestContext> _prepareVoiceContext(
+    String id, {
+    String? excludeMessageId,
+  }) async {
+    final conversation = chatService.getConversation(id);
+    if (conversation == null || !contextProvider.mounted) {
+      throw StateError('voice_conversation_missing');
+    }
+    final settings = contextProvider.read<SettingsProvider>();
+    final assistants = contextProvider.read<AssistantProvider>();
+    final assistant = conversation.assistantId == null
+        ? assistants.currentAssistant
+        : assistants.getById(conversation.assistantId!);
+    final model = messageGenerationService.getModelConfig(
+      settings,
+      assistant,
+      conversation: conversation,
+      voiceConversation: true,
+    );
+    final provider = model.providerKey;
+    final modelId = model.modelId;
+    if (provider == null || modelId == null) {
+      throw StateError('voice_model_missing');
+    }
+    final messages = await chatController.messagesForGenerationContext(
+      conversation,
+      maxMessages: await _contextReadLimit(assistant, conversation),
+    );
+    if (!contextProvider.mounted) throw StateError('voice_conversation_closed');
+    final prepared = await messageGenerationService
+        .prepareApiMessagesWithInjections(
+          messages: messages.where((m) => m.id != excludeMessageId).toList(),
+          versionSelections: _versionSelections,
+          currentConversation: conversation,
+          settings: settings,
+          assistant: assistant,
+          assistantId: assistant?.id,
+          providerKey: provider,
+          modelId: modelId,
+          approvalService: contextProvider.read<ToolApprovalService?>(),
+          askUserService: contextProvider.read<AskUserInteractionService?>(),
+          voiceConversation: true,
+        );
+    return _voiceContext(prepared, settings, provider, modelId, assistant, id);
+  }
+
+  VoiceRequestContext _voiceContext(
+    PreparedGeneration prepared,
+    SettingsProvider settings,
+    String provider,
+    String modelId,
+    Assistant? assistant,
+    String conversationId,
+  ) {
+    final voice = contextProvider.read<VoiceCallRuntime?>();
+    final status = voice?.conversationId == conversationId
+        ? voice?.taskStatusMessage
+        : null;
+    // Keep call instructions in the same position before and after the user turn.
+    final prefixLength = prepared.apiMessages
+        .takeWhile((message) => message['role'] == 'system')
+        .length;
+    prepared.apiMessages.insertAll(prefixLength, [
+      if (status != null) status,
+      {
+        'role': 'system',
+        'content': settings.voicePhoneControlEnabled
+            ? '本机已开启通话手机控制。用户明确要求操作手机时，调用 ask_backend，'
+                  '让思考档使用 phone_control 完成。保持同一个助手的口吻；'
+                  '不能仅口头描述步骤或声称已操作，必须根据真实工具结果回复。'
+                  '手机控制仍受当前助手工具权限和系统无障碍权限限制。'
+            : '本机未开启通话手机控制。不要调用 phone_control，也不要声称能操作手机。'
+                  '用户要求操作手机时，告知可在通话设置中开启手机控制。',
+      },
+    ]);
+    final backend = resolveVoiceModel(
+      settings,
+      conversation: chatService.getConversation(conversationId),
+      assistant: assistant,
+      thinking: true,
+    );
+    return VoiceRequestContext(
+      config: settings.getProviderConfig(provider),
+      modelId: modelId,
+      backendConfig: settings.getProviderConfig(
+        backend.providerKey ?? provider,
+      ),
+      backendModelId: backend.modelId ?? modelId,
+      messages: prepared.apiMessages,
+      tools: prepared.toolDefs,
+      canControlPhone: () => settings.voicePhoneControlEnabled,
+      onToolCall: prepared.onToolCall,
+      headers: buildConversationRequestHeaders(
+        conversationId: conversationId,
+        customHeaders: generationController.buildCustomHeaders(assistant),
+      ),
+      body: generationController.buildCustomBody(assistant),
+    );
+  }
+
+  Future<String> _persistVoiceResult(
+    String id,
+    VoiceBackendResult result,
+    String spoken,
+  ) async {
+    final voice = contextProvider.read<VoiceCallRuntime?>();
+    if (chatService.getConversation(id) == null) {
+      throw StateError('voice_conversation_missing');
+    }
+    var messageId = result.messageId;
+    if (messageId != null) {
+      await chatController.updateMessage(messageId, content: spoken);
+      onMessagesChanged?.call();
+    } else {
+      final message = await chatService.addMessage(
+        conversationId: id,
+        role: 'assistant',
+        content: spoken,
+        modelId: result.context.modelId,
+        providerId: result.context.config.id,
+      );
+      // Preserve the message identity even if saving diagnostic metadata fails.
+      result.messageId = message.id;
+      messageId = message.id;
+      if (chatController.currentConversation?.id == id) {
+        await chatController.appendPersistedTailMessage(message);
+        onMessagesChanged?.call();
+      }
+    }
+    await chatService.setProviderArtifact(
+      messageId,
+      'voice_backend_result',
+      jsonEncode({
+        'taskId': result.id,
+        'question': result.question,
+        'facts': result.text,
+        'status': result.failed ? 'failed' : 'completed',
+        if (result.failureReason != null) 'reason': result.failureReason,
+        if (result.phoneTask) ...{
+          'phoneTask': true,
+          'superseded': voice?.isCurrent(result) != true,
+          'phoneCalls': result.phoneCalls,
+        },
+      }),
+    );
+    return messageId;
   }
 
   final MobileBackgroundCoordinator _background;
@@ -256,6 +443,9 @@ class ChatActions {
   final MessageGenerationService messageGenerationService;
   final BuildContext contextProvider;
   final ContextUsageService? contextUsage;
+  final _historyContexts = <String, RequestHistoryContext>{};
+  final _nativeUsage = <String, NativeCompactionUsage>{};
+  final _contextReaders = <String, ChatContextReader>{};
 
   // ============================================================================
   // Callbacks for UI updates (set by HomeViewModel)
@@ -276,6 +466,12 @@ class ChatActions {
 
   /// Called when an error occurs during streaming.
   void Function(String error)? onStreamError;
+  void Function(
+    ChatMessage message,
+    String error,
+    List<MessagePart> originalParts,
+  )?
+  onContextOverflow;
 
   /// Called when stream finishes and title may need to be generated.
   void Function(String conversationId)? onMaybeGenerateTitle;
@@ -476,10 +672,12 @@ class ChatActions {
   }
 
   List<Map<String, dynamic>> _copyToolEvents(String messageId) {
-    return (_streamingToolEvents[messageId] ?? const <Map<String, dynamic>>[])
-        .map((event) => Map<String, dynamic>.from(event))
-        .toList(growable: false);
+    return _toolEventSnapshots[messageId] ??= ToolEventSnapshot(
+      _streamingToolEvents[messageId] ?? const <Map<String, dynamic>>[],
+    );
   }
+
+  final _toolEventSnapshots = <String, List<Map<String, dynamic>>>{};
 
   ChatMessage _messageWithCurrentReasoning(ChatMessage message) {
     final messageId = message.id;
@@ -604,8 +802,11 @@ class ChatActions {
   }
 
   void _clearGenerationRuntimeState(ChatMessage message) {
+    _historyContexts.remove(message.id)?.dispose();
+    _contextReaders.remove(message.id);
     _generationCheckpointCursors.remove(message.id);
     _streamingToolEvents.remove(message.id);
+    _toolEventSnapshots.remove(message.id);
     _streamingStates.remove(message.id);
     _activeAssistantMessages.removeIfMatches(message);
   }
@@ -666,6 +867,7 @@ class ChatActions {
     String? content,
     Map<String, dynamic>? metadata,
   }) {
+    _toolEventSnapshots.remove(messageId);
     final events = _streamingToolEvents.putIfAbsent(
       messageId,
       () => <Map<String, dynamic>>[],
@@ -749,43 +951,15 @@ class ChatActions {
     required String providerKey,
     required String modelId,
     Assistant? assistant,
+    bool voiceConversation = false,
   }) {
     return selectReasoningRequest(
       settings: settings,
       config: settings.getProviderConfig(providerKey),
       modelId: modelId,
       assistant: assistant,
+      voiceConversation: voiceConversation,
     );
-  }
-
-  Conversation _conversationForMessageContext(
-    Conversation conversation,
-    List<ChatMessage> messages, {
-    int? maxRawTruncateIndex,
-  }) {
-    final completeConversation = chatController
-        .conversationForCompleteHistoryContext(conversation);
-    return conversationForMessageContext(
-      conversation: completeConversation,
-      messages: messages,
-      maxRawTruncateIndex: maxRawTruncateIndex,
-    );
-  }
-
-  @visibleForTesting
-  static Conversation conversationForMessageContext({
-    required Conversation conversation,
-    required List<ChatMessage> messages,
-    int? maxRawTruncateIndex,
-  }) {
-    final rawTruncateIndex = conversation.truncateIndex;
-    if (maxRawTruncateIndex != null && rawTruncateIndex > maxRawTruncateIndex) {
-      return conversation.copyWith(truncateIndex: -1);
-    }
-    if (rawTruncateIndex < 0 || rawTruncateIndex <= messages.length) {
-      return conversation;
-    }
-    return conversation.copyWith(truncateIndex: -1);
   }
 
   @visibleForTesting
@@ -1065,16 +1239,9 @@ class ChatActions {
         TextPart(visibleText ?? _transformAssistantContent(state)),
       ];
     }
-    final transformed = [
-      for (final part in parts)
-        if (part is TextPart)
-          TextPart(_transformAssistantContent(state, part.text))
-        else if (part is! ImagePart || !isBlankImageUri(part.uri))
-          part,
-    ];
-    if (visibleText == null) return transformed;
-    return assistantPartsForVisibleText(
-      parts: transformed,
+    return state.partSnapshots.update(
+      parts,
+      transform: (text) => _transformAssistantContent(state, text),
       visibleText: visibleText,
     );
   }
@@ -1139,7 +1306,8 @@ class ChatActions {
     bool scheduledPreview = true,
   }) async {
     final claimToken = ++_sendInFlightClaimSerial;
-    if (isSendInFlight(conversation.id)) {
+    if (isSendInFlight(conversation.id) ||
+        chatService.contextCompression.blocksSending(conversation.id)) {
       return ChatActionResult.inFlight();
     }
     _sendInFlightClaims[conversation.id] = claimToken;
@@ -1157,6 +1325,11 @@ class ChatActions {
     } finally {
       if (_sendInFlightClaims[conversation.id] == claimToken) {
         _sendInFlightClaims.remove(conversation.id);
+        chatService.contextCompression.resumeIfReady(conversation.id);
+        onLoadingChanged?.call(
+          conversation.id,
+          chatController.isConversationLoading(conversation.id),
+        );
       }
     }
   }
@@ -1171,10 +1344,7 @@ class ChatActions {
     bool scheduledNotify = true,
     bool scheduledPreview = true,
   }) async {
-    final content = input.text.trim();
-    if (content.isEmpty &&
-        input.imagePaths.isEmpty &&
-        input.documents.isEmpty) {
+    if (input.isEmpty) {
       return ChatActionResult.error('empty_input');
     }
 
@@ -1194,15 +1364,25 @@ class ChatActions {
     } catch (e) {
       return ChatActionResult.error(e.toString());
     }
-    final assistant = assistantOverride ?? assistantProvider.currentAssistant;
-    final assistantId = assistant?.id;
-    final modelConfig =
-        modelOverride ??
-        messageGenerationService.getModelConfig(
-          settings,
-          assistant,
-          conversation: conversation,
+    final assistant =
+        assistantOverride ??
+        assistantProvider.resolveConversationAssistant(
+          conversation.assistantId,
         );
+    final assistantId = assistant?.id;
+    final modelConfig = input.voiceConversation
+        ? messageGenerationService.getModelConfig(
+            settings,
+            assistant,
+            conversation: conversation,
+            voiceConversation: true,
+          )
+        : modelOverride ??
+              messageGenerationService.getModelConfig(
+                settings,
+                assistant,
+                conversation: conversation,
+              );
 
     if (modelConfig.providerKey == null || modelConfig.modelId == null) {
       return ChatActionResult.noModel();
@@ -1332,6 +1512,7 @@ class ChatActions {
               providerKey: providerKey,
               modelId: modelId,
               assistant: assistant,
+              voiceConversation: input.voiceConversation,
             ),
           );
       // Prepare API messages
@@ -1359,6 +1540,7 @@ class ChatActions {
             askUserService: askUserService,
             processingMessageId: assistantMessage.id,
             requiredAttachmentMessageId: userMessage.id,
+            voiceConversation: input.voiceConversation,
           );
 
       // Build user image paths
@@ -1371,6 +1553,31 @@ class ChatActions {
       );
 
       // Execute generation
+      if (!contextProvider.mounted) return;
+      if (!_activeAssistantMessages.isActive(assistantMessage)) return;
+      final voice = contextProvider.read<VoiceCallRuntime?>();
+      final callActive =
+          contextProvider.read<TtsProvider?>()?.voiceConversationActive == true;
+      if (input.voiceConversation &&
+          callActive &&
+          voice != null &&
+          voice.conversationId != conversation.id) {
+        voice.begin(conversation.id);
+      }
+      final useVoice =
+          input.voiceConversation &&
+          callActive &&
+          voice?.conversationId == conversation.id;
+      final voiceContext = useVoice
+          ? _voiceContext(
+              prepared,
+              settings,
+              providerKey,
+              modelId,
+              assistant,
+              conversation.id,
+            )
+          : null;
       final ctx = messageGenerationService.buildGenerationContext(
         assistantMessage: assistantMessage,
         prepared: prepared,
@@ -1386,12 +1593,29 @@ class ChatActions {
         scheduledNotify: scheduledNotify,
         scheduledPreview: scheduledPreview,
         generateTitleOnFinish: true,
+        voiceConversation: input.voiceConversation,
+        voiceTools: useVoice ? voiceContext!.frontendTools : null,
+        voiceToolHandler: useVoice
+            ? (name, arguments, {String? toolCallId}) async {
+                if (voice!.conversationId != conversation.id) {
+                  throw StateError('voice_call_ended');
+                }
+                return jsonEncode(
+                  voice.handleFrontendTool(
+                    name,
+                    arguments,
+                    voiceContext!,
+                    input: input.text,
+                  ),
+                );
+              }
+            : null,
+        voiceDraft: useVoice
+            ? voice!.claimDraft(input.text, voiceContext!)
+            : null,
         generationRunId: generationRunId,
       );
 
-      if (!_activeAssistantMessages.isActive(assistantMessage)) {
-        return;
-      }
       await _executeGeneration(ctx);
     } catch (e) {
       await handleSendGenerationFailure(
@@ -1513,14 +1737,17 @@ class ChatActions {
     bool scheduled = false,
     bool scheduledNotify = true,
     bool scheduledPreview = true,
+    String? expectedContextState,
   }) async {
     final claimToken = ++_sendInFlightClaimSerial;
-    if (isSendInFlight(conversation.id)) {
+    if (isSendInFlight(conversation.id) ||
+        chatService.contextCompression.blocksSending(conversation.id)) {
       return ChatActionResult.inFlight();
     }
     _sendInFlightClaims[conversation.id] = claimToken;
     try {
       return await _regenerateAtMessageClaimed(
+        expectedContextState: expectedContextState,
         message: message,
         conversation: conversation,
         assistantAsNewReply: assistantAsNewReply,
@@ -1536,6 +1763,11 @@ class ChatActions {
     } finally {
       if (_sendInFlightClaims[conversation.id] == claimToken) {
         _sendInFlightClaims.remove(conversation.id);
+        chatService.contextCompression.resumeIfReady(conversation.id);
+        onLoadingChanged?.call(
+          conversation.id,
+          chatController.isConversationLoading(conversation.id),
+        );
       }
     }
   }
@@ -1552,9 +1784,16 @@ class ChatActions {
     bool scheduled = false,
     bool scheduledNotify = true,
     bool scheduledPreview = true,
+    String? expectedContextState,
   }) async {
     // Avoid using BuildContext across async gaps (this class holds a BuildContext).
     final settings = contextProvider.read<SettingsProvider>();
+    final beforeFixedStartMessage = AppLocalizations.of(
+      contextProvider,
+    )!.contextBeforeFixedStart;
+    final atFixedStartMessage = AppLocalizations.of(
+      contextProvider,
+    )!.contextRegenerateFixedStart;
     final truncateFuture =
         !preserveFollowingMessages && settings.regenerateDeleteTrailingMessages;
     final assistantProvider = contextProvider.read<AssistantProvider>();
@@ -1572,22 +1811,51 @@ class ChatActions {
     } catch (e) {
       return ChatActionResult.error(e.toString());
     }
-    final assistant = assistantOverride ?? assistantProvider.currentAssistant;
+    final assistant =
+        assistantOverride ??
+        assistantProvider.resolveConversationAssistant(
+          conversation.assistantId,
+        );
 
     await cancelStreaming(conversation);
 
     final isTemporaryConversation = chatService.isTemporaryConversation(
       conversation.id,
     );
+    final contextLimit = await _contextReadLimit(assistant, conversation);
     final completeMessages = isTemporaryConversation
         ? await chatController.messagesForCompleteHistoryContext(conversation)
         : await chatController.messagesForGenerationContext(
             conversation,
-            maxMessages: await _contextReadLimit(assistant, conversation),
+            // Match the send path's lookback before the final API trim. The
+            // target reply occupies a slot but is replaced by an empty draft.
+            maxMessages: contextLimit + 2,
             throughRevisionId: message.id,
             includeFollowingAssistant: true,
           );
     final idx = completeMessages.indexWhere((m) => m.id == message.id);
+    final fixedStart = ContextHistory.fixedStart(
+      await chatService.loadContextOperations(conversation.id),
+    );
+    if (fixedStart != null &&
+        (idx < 0 ||
+            (isTemporaryConversation &&
+                completeMessages.indexWhere(
+                      (m) =>
+                          ContextHistory.group(m) ==
+                          ContextHistory.group(message),
+                    ) <
+                    completeMessages.indexWhere(
+                      (m) =>
+                          ContextHistory.group(m) == fixedStart.anchorGroupId,
+                    )))) {
+      return ChatActionResult.error(beforeFixedStartMessage);
+    }
+    if (!assistantAsNewReply &&
+        message.role == 'assistant' &&
+        fixedStart?.anchorGroupId == ContextHistory.group(message)) {
+      return ChatActionResult.error(atFixedStartMessage);
+    }
     if (idx < 0) {
       return ChatActionResult.error('message_not_found');
     }
@@ -1644,6 +1912,7 @@ class ChatActions {
       assistantAsNewReply: assistantAsNewReply,
     )) {
       begin = await messageGenerationService.beginAssistantGeneration(
+        expectedContextState: expectedContextState,
         conversationId: conversation.id,
         modelId: modelId,
         providerKey: providerKey,
@@ -1662,6 +1931,7 @@ class ChatActions {
                 ) +
                 1;
       begin = await messageGenerationService.beginRegeneration(
+        expectedContextState: expectedContextState,
         conversationId: conversation.id,
         modelId: modelId,
         providerKey: providerKey,
@@ -1686,12 +1956,19 @@ class ChatActions {
       regenerationVersionSelections[groupId] = assistantMessage.version;
     }
 
-    final regenerationMessages = ChatActions.buildRegenerationMessages(
-      messages: completeMessages,
-      lastKeep: versioning.lastKeep,
-      targetGroupId: versioning.targetGroupId,
-      assistantPlaceholder: assistantMessage,
-    );
+    final regenerationMessages = isTemporaryConversation
+        ? await chatController.messagesForGenerationContext(
+            conversation,
+            // Use the same pre-trim history window as a normal send.
+            maxMessages: contextLimit + 2,
+            throughRevisionId: assistantMessage.id,
+          )
+        : ChatActions.buildRegenerationMessages(
+            messages: completeMessages,
+            lastKeep: versioning.lastKeep,
+            targetGroupId: versioning.targetGroupId,
+            assistantPlaceholder: assistantMessage,
+          );
 
     // Keep the loaded window around the persisted generation message instead
     // of replacing a distant reading position with the conversation tail
@@ -1735,13 +2012,7 @@ class ChatActions {
             .prepareApiMessagesWithInjections(
               messages: regenerationMessages,
               versionSelections: regenerationVersionSelections,
-              currentConversation: isTemporaryConversation
-                  ? _conversationForMessageContext(
-                      conversation,
-                      regenerationMessages,
-                      maxRawTruncateIndex: versioning.lastKeep,
-                    )
-                  : conversation.copyWith(truncateIndex: -1),
+              currentConversation: conversation.copyWith(truncateIndex: -1),
               settings: settings,
               assistant: assistant,
               assistantId: assistantId,
@@ -1824,7 +2095,11 @@ class ChatActions {
     required Conversation conversation,
     bool allowImagesApiRouting = true,
   }) async {
-    if (isSendInFlight(conversation.id)) {
+    final compression = chatService.contextCompression.taskFor(conversation.id);
+    if (isSendInFlight(conversation.id) ||
+        (compression != null &&
+            compression.active &&
+            compression.phase != CompressionPhase.waiting)) {
       return ChatActionResult.inFlight();
     }
 
@@ -1843,7 +2118,9 @@ class ChatActions {
     } catch (e) {
       return ChatActionResult.error(e.toString());
     }
-    final assistant = assistantProvider.currentAssistant;
+    final assistant = assistantProvider.resolveConversationAssistant(
+      conversation.assistantId,
+    );
 
     final visibleIndex = _messages.indexWhere(
       (candidate) => candidate.id == message.id,
@@ -1890,10 +2167,29 @@ class ChatActions {
         ),
       );
     }
-    final streamingMessage = completeMessages[contextIndex].copyWith(
+    final answeredMessage = completeMessages[contextIndex].copyWith(
       parts: resumedParts.parts,
-      isStreaming: true,
     );
+    if (answeredMessage.providerId != providerKey ||
+        answeredMessage.modelId != modelId) {
+      // Native signatures belong to the source of each reply. Keep the answered
+      // tool round on its original message and give the new source its own reply.
+      // Persist cached answers too, since temporary chats keep them separately.
+      await chatService.updateMessage(
+        answeredMessage.id,
+        parts: answeredMessage.parts,
+      );
+      return regenerateAtMessage(
+        message: answeredMessage,
+        conversation: conversation,
+        assistantAsNewReply: true,
+        preserveFollowingMessages: true,
+        allowImagesApiRouting: allowImagesApiRouting,
+        assistantOverride: assistant,
+        modelOverride: (providerKey: providerKey, modelId: modelId),
+      );
+    }
+    final streamingMessage = answeredMessage.copyWith(isStreaming: true);
     _activeAssistantMessages.put(streamingMessage);
     chatController.publishGenerationStarted(streamingMessage);
     await chatService.updateMessage(streamingMessage.id, isStreaming: true);
@@ -2000,20 +2296,27 @@ class ChatActions {
   }
 
   Future<void> _cancelStreamingByIdOnce(String cid) async {
+    final voiceFrontend =
+        contextProvider.mounted &&
+        contextProvider.read<VoiceCallRuntime?>()?.conversationId == cid;
     // Cancel pending tool approval requests for this conversation to prevent
     // deadlock. Scoped by conversation id: the static deletion entry points
     // (cancelActiveGenerationFor / cancelActiveGenerationsForAssistant) may
     // cancel a background conversation while another one is streaming, and a
     // global cancelAll would deny that other conversation's pending approvals.
     try {
-      contextProvider.read<ToolApprovalService>().cancelForConversation(cid);
+      if (!voiceFrontend) {
+        contextProvider.read<ToolApprovalService>().cancelForConversation(cid);
+      }
     } catch (_) {
       // ToolApprovalService may not be registered yet
     }
     try {
-      contextProvider.read<AskUserInteractionService>().cancelForConversation(
-        cid,
-      );
+      if (!voiceFrontend) {
+        contextProvider.read<AskUserInteractionService>().cancelForConversation(
+          cid,
+        );
+      }
     } catch (_) {
       // AskUserInteractionService may not be registered yet
     }
@@ -2138,8 +2441,372 @@ class ChatActions {
   // Stream Execution
   // ============================================================================
 
+  Future<RequestHistoryContext?> _historyContext(
+    stream_ctrl.GenerationContext ctx,
+    stream_ctrl.StreamingState state,
+  ) async {
+    final id = state.conversationId;
+    final liveSettings = contextProvider.read<SettingsProvider>();
+    final preferences = await chatService.compressionConfig(
+      id,
+      liveSettings.compressionDefaults,
+    );
+    if (isStopping(id) ||
+        !identical(_streamingStates[state.messageId], state) ||
+        !_activeAssistantMessages.isActive(ctx.assistantMessage)) {
+      return null;
+    }
+    if (preferences.mode == AutoCompressionMode.off &&
+        !preferences.replaceConsumedTools) {
+      return null;
+    }
+    if (chatService.contextCompression.consumeAutomaticSkip(id)) return null;
+    final user = ctx.apiMessages
+        .where(
+          (m) =>
+              m['role'] == 'user' &&
+              m[imageContextOwnerKey] is String &&
+              !(m[imageContextOwnerKey] as String).startsWith(
+                ContextOperation.summaryPrefix,
+              ),
+        )
+        .lastOrNull;
+    if (user == null) return null;
+    final userId = user[imageContextOwnerKey] as String;
+    final allowedMessageIds = ctx.apiMessages
+        .map((message) => message[imageContextOwnerKey])
+        .whereType<String>()
+        .toSet();
+    final spec = ModelSpecResolver.instance.spec(ctx.config, ctx.modelId);
+    final window = preferences.planningWindow ?? spec.contextWindow;
+    final kind = ProviderConfig.classify(
+      ctx.providerKey,
+      explicitType: ctx.config.providerType,
+    );
+    var disposed = false;
+    var allowed = preferences.mode == AutoCompressionMode.auto;
+    final useNative = preferences.nativeEnabled && allowed;
+    final nativeScope =
+        '${nativeCompactionScope(ctx.config)}:${spec.apiModelId ?? ctx.modelId}';
+    var nativeAttempted = false;
+    var notified = false;
+    final attempted = <String>{};
+    bool cancelled() =>
+        disposed ||
+        isStopping(id) ||
+        !identical(_streamingStates[state.messageId], state) ||
+        !_activeAssistantMessages.isActive(ctx.assistantMessage);
+    late RequestHistoryContext history;
+    Future<int> estimate(
+      Map<String, dynamic> body, {
+      Set<String> excluded = const {},
+    }) async {
+      final projected =
+          await ctx.imageContext?.project(body, excludedOwners: excluded) ??
+          body;
+      return (estimateRequestInput(projected, kind) * history.calibration)
+          .ceil();
+    }
+
+    Future<void> checkMode() async {
+      final current = await chatService.compressionConfig(
+        id,
+        liveSettings.compressionDefaults,
+      );
+      if (cancelled()) return;
+      allowed =
+          current.mode == AutoCompressionMode.auto &&
+          current.nativeEnabled == preferences.nativeEnabled;
+      if (!allowed &&
+          chatService.contextCompression.taskFor(id)?.automatic == true) {
+        await chatService.contextCompression.cancel(id);
+      }
+    }
+
+    void settingsChanged() {
+      unawaited(checkMode());
+    }
+
+    history = RequestHistoryContext(
+      currentUserId: userId,
+      targetMessageId: state.messageId,
+      isCancelled: cancelled,
+      nativeCompression: useNative,
+      onUsage: (body, usage) {
+        final anchor = NativeCompactionUsage.record(body, nativeScope, usage);
+        if (anchor != null) _nativeUsage[id] = anchor;
+      },
+      beforeRequest: (body, project, overflow) async {
+        if (cancelled()) return null;
+        // A custom Responses input replaces the transcript. It has no message
+        // ownership to compact or safely project back into this request.
+        final input = body['input'];
+        if (input != null && input is! List) return null;
+        final current = await chatService.compressionConfig(
+          id,
+          liveSettings.compressionDefaults,
+        );
+        allowed =
+            current.mode == AutoCompressionMode.auto &&
+            current.nativeEnabled == preferences.nativeEnabled;
+        if (current.mode == AutoCompressionMode.off ||
+            current.nativeEnabled != preferences.nativeEnabled ||
+            (current.nativeEnabled &&
+                current.mode == AutoCompressionMode.auto &&
+                !useNative) ||
+            nativeAttempted) {
+          return null;
+        }
+        var before = await estimate(body);
+        history.lastEstimatedTokens = (before / history.calibration).ceil();
+        final output = normalizedRequestOutputReserve(body, spec.maxOutput);
+        final budget = window == null
+            ? null
+            : CompressionInputBudget(window: window, output: output);
+        final opaque = (input as List? ?? const []).whereType<Map>().any(
+          (item) => item[nativeCompactionWireKey] == true,
+        );
+        if (opaque) {
+          final measured = contextUsage?.snapshot(id);
+          final nativeEstimate = _nativeUsage[id]?.estimate(body, nativeScope);
+          // A pre-compaction/stale estimate must not immediately trigger text
+          // compression and replace the native result the user just created.
+          if (!overflow &&
+              nativeEstimate == null &&
+              (measured?.state != ContextUsageState.exact ||
+                  measured?.revision != chatService.contextRevision(id))) {
+            return null;
+          }
+          before = overflow
+              ? math.max(before, budget?.input ?? window ?? before)
+              : nativeEstimate ?? measured!.usedTokens;
+        }
+        if (!overflow &&
+            (budget == null || !budget.shouldTrigger(before, preferences))) {
+          return null;
+        }
+        if (current.mode == AutoCompressionMode.notify) {
+          if (!notified) {
+            notified = true;
+            viewModel.onError?.call('compression_near_limit');
+          }
+          return null;
+        }
+        if (chatService.contextCompression.taskFor(id)?.active == true) {
+          return null;
+        }
+        await _checkpointWriters[state.messageId]?.barrier();
+        if (cancelled() || !allowed) return null;
+        final snapshot = await chatService.loadContextSnapshot(id);
+        final source = ContextHistory.throughMessage(snapshot.messages, userId);
+        final options = CompressContextOptions(
+          mode: CompressContextLimitMode.keepRecent,
+          native: useNative,
+          keepUserMessages: useNative
+              ? preferences.nativeKeepRecentUserTurns
+              : preferences.keepRecentUserTurns,
+        );
+        final selection = selectCompressionHistory(
+          source,
+          snapshot.operations,
+          options,
+          protectedMessageId: userId,
+          effectiveMessageIds: allowedMessageIds,
+        );
+        if (selection.covered.isEmpty || selection.needsRegeneration) {
+          return null;
+        }
+        final fingerprint = ContextHistory.fingerprint(
+          source,
+          snapshot.operations,
+        );
+        if (!attempted.add(fingerprint)) return null;
+        nativeAttempted = useNative;
+        final excluded = selection.covered.map((m) => m.id).toSet();
+        List<ChatMessage> candidateHistory(ContextOperation candidate) =>
+            ContextHistory.resolve(source, [...snapshot.operations, candidate])
+                .where(
+                  (message) =>
+                      allowedMessageIds.contains(message.id) ||
+                      message.id == candidate.summaryMessageId,
+                )
+                .toList();
+        Future<List<Map<String, dynamic>>> rebuild(
+          ContextOperation candidate,
+        ) async {
+          final messages = candidateHistory(candidate);
+          final preview = await messageGenerationService.previewContextAssembly(
+            conversationId: id,
+            providerKey: ctx.providerKey,
+            modelId: ctx.modelId,
+            assistantId: chatService.getConversation(id)?.assistantId,
+            messagesOverride: messages,
+          );
+          return preview.apiMessages;
+        }
+
+        List<Map<String, dynamic>>? replacement;
+        try {
+          var runtimeConfig = preferences;
+          if (budget != null && !useNative) {
+            final empty = ContextOperation(
+              id: 'planning',
+              kind: ContextOperationKind.compress,
+              anchorGroupId: ContextHistory.group(selection.covered.last),
+              appliedAfterGroupId: ContextHistory.group(source.last),
+              sourceGroups: selection.covered
+                  .map(ContextHistory.group)
+                  .toList(),
+              dependencies: selection.dependencies,
+              createdAt: DateTime.now(),
+              compressionDetails: const {'envelope': 'history-v1'},
+            );
+            final fixed = await estimate(
+              project(await rebuild(empty)),
+              excluded: excluded,
+            );
+            final space =
+                (budget.input * preferences.targetInputRatio).floor() - fixed;
+            if (space < 128) {
+              if (!notified) {
+                notified = true;
+                viewModel.onError?.call('compression_reference_too_large');
+              }
+              return null;
+            }
+            runtimeConfig = preferences.withOverrides({
+              'summaryTokens': space.clamp(128, preferences.summaryTokens),
+            });
+          }
+          final request = await viewModel.buildCompressionRequest(
+            id,
+            options: options,
+            automatic: true,
+            beforeMessageId: userId,
+            effectiveMessageIds: Set.unmodifiable(allowedMessageIds),
+            configOverride: runtimeConfig,
+            nativeModel: useNative
+                ? (
+                    providerKey: ctx.providerKey,
+                    modelId: ctx.modelId,
+                    config: ctx.config,
+                  )
+                : null,
+            isCancelled: () => cancelled() || !allowed,
+            acceptCandidate: (candidate) async {
+              final next = await rebuild(candidate);
+              if (useNative) {
+                // Validate the wire projection before committing the operation.
+                // Only the provider can measure the resulting opaque window.
+                validateNativeCompactionScope(next, ctx.config);
+                project(next);
+                replacement = next;
+                return true;
+              }
+              final after = await estimate(project(next), excluded: excluded);
+              final accepted = budget == null
+                  ? after < before
+                  : budget.accepts(
+                      before: before,
+                      after: after,
+                      config: preferences,
+                    );
+              if (accepted) replacement = next;
+              return accepted;
+            },
+          );
+          final task = await chatService.contextCompression.runAtSafePoint(
+            id,
+            request,
+          );
+          if (cancelled() ||
+              !allowed ||
+              task.phase != CompressionPhase.completed) {
+            return null;
+          }
+          ctx.imageContext?.compressedOwners.addAll(excluded);
+          allowedMessageIds.add(task.candidate!.summaryMessageId);
+          // Publish activation for the accepted projection at the real request
+          // boundary. Candidate/reference previews above remain read-only.
+          try {
+            await messageGenerationService.prepareCompressedContext(
+              conversationId: id,
+              providerKey: ctx.providerKey,
+              modelId: ctx.modelId,
+              assistantId: chatService.getConversation(id)?.assistantId,
+              messagesOverride: candidateHistory(task.candidate!),
+            );
+          } catch (error) {
+            debugPrint('[Compression activation] $error');
+          }
+          return replacement;
+        } catch (error) {
+          // Estimated capacity is not a server rejection. A failed optional
+          // compaction never blocks the original normal request.
+          debugPrint('[AutomaticCompression] $error');
+          return null;
+        }
+      },
+    );
+    final canRead =
+        preferences.replaceConsumedTools &&
+        ctx.onToolCall != null &&
+        spec.abilities.contains(ModelAbility.tool) &&
+        ctx.toolDefs.any(
+          (tool) => (tool['function'] as Map?)?['name'] != 'read_chat_image',
+        );
+    if (canRead) {
+      final reader = ChatContextReader(() async {
+        if (cancelled() ||
+            !(await chatService.compressionConfig(
+              id,
+              liveSettings.compressionDefaults,
+            )).replaceConsumedTools) {
+          return [];
+        }
+        await _checkpointWriters[state.messageId]?.barrier();
+        final snapshot = await chatService.loadContextSnapshot(id);
+        final allowed = ContextHistory.throughMessage(
+          snapshot.messages,
+          state.messageId,
+        ).map((m) => m.id).toSet();
+        return ContextHistory.resolve(
+          snapshot.messages,
+          snapshot.operations.where((op) => !op.isCompression).toList(),
+        ).where((m) => allowed.contains(m.id)).toList();
+      });
+      _contextReaders[state.messageId] = reader;
+      history.referenceResults = reader.replacements;
+      ctx.toolDefs.add(readChatContextDefinition);
+    }
+    liveSettings.addListener(settingsChanged);
+    chatService.addListener(settingsChanged);
+    history.onDispose = () {
+      if (disposed) return;
+      disposed = true;
+      liveSettings.removeListener(settingsChanged);
+      chatService.removeListener(settingsChanged);
+      if (chatService.contextCompression.taskFor(id)?.automatic == true) {
+        unawaited(chatService.contextCompression.cancel(id));
+      }
+    };
+    _historyContexts[state.messageId] = history;
+    return history;
+  }
+
   /// Execute generation with the given context.
   Future<void> _executeGeneration(stream_ctrl.GenerationContext ctx) async {
+    final voice = contextProvider.read<VoiceCallRuntime?>();
+    final toolEvents = chatService.getToolEventsForMessage(
+      ctx.assistantMessage,
+    );
+    // Background sends may never have rendered their placeholder. Restore the
+    // seed before ingesting events so a later first UI restore cannot replace
+    // live reasoning segments still owned by this generation's id map.
+    streamController.restoreMessageUiState(
+      ctx.assistantMessage,
+      getToolEventsFromDb: (_) => toolEvents,
+    );
     final state = stream_ctrl.StreamingState(
       ctx,
       responsesTurnPrefix: chatService.getProviderArtifactForMessage(
@@ -2167,10 +2834,10 @@ class ChatActions {
     // Mark this message as actively streaming to suppress UI rebuilds
     streamController.markStreamingStarted(state.messageId);
     _activeAssistantMessages.put(state.ctx.assistantMessage);
-    _streamingToolEvents[state.messageId] = chatService
-        .getToolEventsForMessage(ctx.assistantMessage)
+    _streamingToolEvents[state.messageId] = toolEvents
         .map((event) => Map<String, dynamic>.from(event))
         .toList();
+    _toolEventSnapshots.remove(state.messageId);
     _checkpointWriters[state.messageId] =
         LatestWinsCheckpointWriter<_StreamingCheckpoint>(
           write: (checkpoint) => chatService.updateStreamingCheckpointSilent(
@@ -2199,6 +2866,15 @@ class ChatActions {
               if (!ctx.streamOutput) {
                 await _checkpointWriters[state.messageId]?.barrier();
                 ToolCallCancellation.current?.throwIfCancelled();
+              }
+              if (name == 'read_chat_context') {
+                final reader = _contextReaders[state.messageId];
+                return reader == null
+                    ? 'Context recall is unavailable.'
+                    : await reader.read(
+                        (args['source_id'] ?? '').toString(),
+                        args['offset'] is int ? args['offset'] as int : 0,
+                      );
               }
               return await toolHandler(name, args, toolCallId: toolCallId);
             } finally {
@@ -2239,31 +2915,54 @@ class ChatActions {
       }
 
       state.requestStartedAt = DateTime.now();
-      final stream = ChatApiService.sendMessageStream(
-        config: ctx.config,
-        modelId: ctx.modelId,
-        messages: ctx.apiMessages,
-        userImagePaths: ctx.userImagePaths,
-        reasoning: selectReasoningRequest(
-          settings: ctx.settings,
-          config: ctx.config,
-          modelId: ctx.modelId,
-          assistant: assistant,
-        ),
-        temperature: assistant?.temperature,
-        topP: assistant?.topP,
-        maxTokens: assistant?.maxTokens,
-        tools: ctx.toolDefs.isEmpty ? null : ctx.toolDefs,
-        onToolCall: onToolCall,
-        extraHeaders: ctx.extraHeaders,
-        extraBody: ctx.extraBody,
-        stream: ctx.streamOutput,
-        requestId: conversationId,
-        conversationId: conversationId,
-        allowImagesApiRouting: ctx.allowImagesApiRouting,
-        ocrActive: ctx.ocrActive,
-        parseMarkdownImageLinks: ctx.settings.sendMarkdownImageLinksAsImages,
-      );
+      final historyContext = ctx.voiceConversation
+          ? null
+          : await _historyContext(ctx, state);
+      if (isStopping(conversationId) ||
+          !identical(_streamingStates[state.messageId], state) ||
+          !_activeAssistantMessages.isActive(ctx.assistantMessage)) {
+        if (identical(_historyContexts[state.messageId], historyContext)) {
+          _historyContexts.remove(state.messageId);
+        }
+        historyContext?.dispose();
+        return;
+      }
+      var stream =
+          ctx.voiceDraft ??
+          ChatApiService.sendMessageStream(
+            historyContext: ctx.voiceConversation ? null : historyContext,
+            imageContext: ctx.voiceConversation ? null : ctx.imageContext,
+            config: ctx.config,
+            modelId: ctx.modelId,
+            messages: ctx.apiMessages,
+            userImagePaths: ctx.userImagePaths,
+            reasoning: selectReasoningRequest(
+              settings: ctx.settings,
+              config: ctx.config,
+              modelId: ctx.modelId,
+              assistant: assistant,
+              voiceConversation: ctx.voiceConversation,
+            ),
+            temperature: assistant?.temperature,
+            topP: assistant?.topP,
+            maxTokens: assistant?.maxTokens,
+            tools: ctx.toolDefs.isEmpty ? null : ctx.toolDefs,
+            onToolCall: onToolCall,
+            extraHeaders: ctx.extraHeaders,
+            extraBody: ctx.extraBody,
+            serviceTier: ctx.serviceTier,
+            stream: ctx.streamOutput,
+            requestId: conversationId,
+            conversationId: conversationId,
+            allowImagesApiRouting: ctx.allowImagesApiRouting,
+            ocrActive: ctx.ocrActive,
+            parseMarkdownImageLinks:
+                ctx.settings.sendMarkdownImageLinksAsImages,
+            clientToolsOnly: ctx.voiceConversation,
+          );
+      if (ctx.voiceConversation && voice?.conversationId == conversationId) {
+        stream = voice!.frontendStream(stream);
+      }
 
       if (!ctx.streamOutput) {
         // HTTP JSON responses still emit tool rounds. Consume them as they
@@ -2292,6 +2991,71 @@ class ChatActions {
   // Stream Chunk Handlers
   // ============================================================================
 
+  /// Some providers finish the request after a tool result without answering.
+  Future<void> _completeScheduledToolAnswer(
+    stream_ctrl.StreamingState state, {
+    String? finishReason,
+  }) async {
+    final ctx = state.ctx;
+    if (!ctx.scheduled ||
+        state.finishHandled ||
+        isStopping(state.conversationId)) {
+      return;
+    }
+    final parts = state.partsHandler.parts;
+    if (!parts.any((part) => part is ToolCallPart) ||
+        parts.any((part) => part is ImagePart || part is FilePart)) {
+      return;
+    }
+    final history = buildAssistantToolHistory(parts);
+    if (ThinkingTagParser.parseWithRanges(
+      history.content,
+    ).visibleContent.trim().isNotEmpty) {
+      return;
+    }
+    if (finishReason == 'content_filter' || finishReason == 'refusal') {
+      throw StateError('定时任务没有收到最终回答（$finishReason）。');
+    }
+    if (!history.messages.any((message) => message['role'] == 'tool')) {
+      throw StateError('定时任务记录了工具调用，但没有收到工具结果或最终回答。');
+    }
+
+    final answer = await ChatApiService.generateMessage(
+      config: ctx.config,
+      modelId: ctx.modelId,
+      messages: [
+        ...ctx.apiMessages,
+        ...history.messages,
+        {
+          'role': 'user',
+          'content': '请根据上面的工具结果直接回答本次定时任务，用用户的语言写出最终结果。如果资料不足，请说明原因。',
+        },
+      ],
+      conversationId: state.conversationId,
+      requestId: state.conversationId,
+      extraHeaders: ctx.extraHeaders,
+      textOnly: true,
+      maxTokens: ctx.assistant?.maxTokens,
+    );
+    if (isStopping(state.conversationId) ||
+        !identical(_streamingStates[state.messageId], state)) {
+      return;
+    }
+    final text = ThinkingTagParser.parseWithRanges(
+      answer.text,
+    ).visibleContent.trim();
+    if (text.isEmpty) {
+      throw StateError('定时任务已收到工具结果，但模型仍未返回最终回答。');
+    }
+    const id = 'scheduled-final-answer';
+    await _handleStreamChunk(const TextStart(id), state);
+    await _handleStreamChunk(TextDelta(id: id, text: text), state);
+    await _handleStreamChunk(const TextEnd(id), state);
+    if (answer.usage case final usage?) {
+      await _handleStreamChunk(Usage(usage, startsRequest: true), state);
+    }
+  }
+
   /// Dispatch stream chunk to appropriate handler.
   Future<void> _handleStreamChunk(
     StreamChunk chunk,
@@ -2305,6 +3069,19 @@ class ChatActions {
     if (chunk is! RetryPending && chunk is! RetryAttemptStart) {
       await _markGenerationStreaming(state);
     }
+    if (chunk is Usage) {
+      _historyContexts[state.messageId]?.recordUsage(chunk.usage);
+    }
+    if (chunk is Finish && state.ctx.scheduled) {
+      await _completeScheduledToolAnswer(
+        state,
+        finishReason: chunk.finishReason,
+      );
+      if (isStopping(state.conversationId) ||
+          !identical(_streamingStates[state.messageId], state)) {
+        return;
+      }
+    }
     state.partsHandler.handle(chunk);
     switch (chunk) {
       case RetryPending() || RetryAttemptStart():
@@ -2312,12 +3089,20 @@ class ChatActions {
       case TextDelta(:final text):
         await _handleContentChunk(state, text);
         _scheduleStreamingCheckpoint(state);
-      case ReasoningDelta(:final text, :final details):
+      case ReasoningStart(:final id):
+        streamController.handleReasoningStart(id, state);
+        _publishAssistantParts(state);
+        _scheduleStreamingCheckpoint(state);
+      case ReasoningEnd(:final id):
+        streamController.handleReasoningEnd(id, state);
+        _publishAssistantParts(state);
+        _scheduleStreamingCheckpoint(state);
+      case ReasoningDelta(:final id, :final text, :final details):
         if (details != null) {
           streamController.setReasoningDetails(state.messageId, details);
         }
         if (text.isNotEmpty && state.ctx.supportsReasoning) {
-          await _handleReasoningChunk(text, state);
+          await _handleReasoningChunk(id, text, state);
         }
         _scheduleStreamingCheckpoint(state);
       case ToolCallStart(:final id, :final toolName):
@@ -2333,7 +3118,10 @@ class ChatActions {
         await _handleToolCallsChunk(chunk, state);
         _scheduleStreamingCheckpoint(state);
       case AssistantRoundEnd():
+        streamController.finishReasoningIfNeeded(state.messageId);
+        state.reasoningById.clear();
         streamController.reasoningDetails.remove(state.messageId);
+        _publishAssistantParts(state);
         _scheduleStreamingCheckpoint(state);
       case ServerToolStart(:final id, :final toolName):
         if (toolName.isNotEmpty) state.pendingToolNames[id] = toolName;
@@ -2358,8 +3146,6 @@ class ChatActions {
         _scheduleStreamingCheckpoint(state);
       case TextStart() ||
           TextEnd() ||
-          ReasoningStart() ||
-          ReasoningEnd() ||
           ServerToolInputDelta() ||
           ServerToolInputEnd():
         break;
@@ -2419,10 +3205,11 @@ class ChatActions {
 
   /// Handle reasoning chunk from stream.
   Future<void> _handleReasoningChunk(
+    String id,
     String reasoning,
     stream_ctrl.StreamingState state,
   ) async {
-    await streamController.handleReasoningChunk(reasoning, state);
+    await streamController.handleReasoningChunk(reasoning, state, id: id);
     _publishAssistantParts(state);
   }
 
@@ -2439,6 +3226,7 @@ class ChatActions {
       },
       setToolEventsInDb:
           (String messageId, List<Map<String, dynamic>> events) async {
+            _toolEventSnapshots.remove(messageId);
             _streamingToolEvents[messageId] = events
                 .map((event) => Map<String, dynamic>.from(event))
                 .toList();
@@ -2764,7 +3552,24 @@ class ChatActions {
     final oauthFailure =
         e is ProviderOAuthException &&
         e.kind == ProviderOAuthFailure.loginRequired;
-    final errorText = oauthFailure ? '' : e.toString();
+    var errorText = oauthFailure ? '' : e.toString();
+    if (e is ImageContextBudgetException && contextProvider.mounted) {
+      errorText = formatImageContextBudgetError(
+        e,
+        AppLocalizations.of(contextProvider)!,
+      );
+    }
+    final tier = state.ctx.serviceTier;
+    final speedL10n = tier != null && contextProvider.mounted
+        ? AppLocalizations.of(contextProvider)
+        : null;
+    if (!oauthFailure &&
+        tier != null &&
+        tier != 'default' &&
+        speedL10n != null) {
+      final mode = tier == 'ultrafast' ? 'UltraFast' : 'Fast';
+      errorText = '${speedL10n.responseSpeedRequestFailed(mode)}\n\n$errorText';
+    }
 
     // Reset file processing state on error, scoped to this message so a
     // background conversation's indicator survives.
@@ -2778,12 +3583,19 @@ class ChatActions {
     final partialContent = state.fullContentRaw.isEmpty
         ? ''
         : _transformAssistantContent(state, state.fullContentRaw);
+    final parts = _assistantPartsForState(state);
     final errorParts = await _sanitizeAssistantImageParts(
-      assistantPartsForStreamError(
-        parts: _assistantPartsForState(state),
-        partialContent: partialContent,
-        errorText: errorText,
-      ),
+      state.ctx.scheduled &&
+              partialContent.isNotEmpty &&
+              parts.any((part) => part is ToolCallPart) &&
+              buildAssistantToolHistory(parts).content.trim().isEmpty &&
+              errorText.isNotEmpty
+          ? [...parts, TextPart(errorText)]
+          : assistantPartsForStreamError(
+              parts: parts,
+              partialContent: partialContent,
+              errorText: errorText,
+            ),
     );
     if (oauthFailure) {
       final providerId =
@@ -2820,13 +3632,32 @@ class ChatActions {
       // handler returns. Re-entering its barrier cancel here would wait on this
       // handler itself and prevent the UI error callback below from firing.
       _conversationStreams.remove(conversationId);
-      if (!oauthFailure) onStreamError?.call(errorText);
+      if (!oauthFailure &&
+          (!state.ctx.scheduled ||
+              chatController.currentConversation?.id == conversationId)) {
+        if (isContextLengthError(errorText) && onContextOverflow != null) {
+          onContextOverflow!(
+            errorMessage,
+            errorText,
+            _assistantPartsForState(state),
+          );
+        } else {
+          onStreamError?.call(errorText);
+        }
+      }
       onStreamFinished?.call(conversationId);
     }
   }
 
   /// Handle stream done callback.
   Future<void> _handleStreamDone(stream_ctrl.StreamingState state) async {
+    if (!state.partsHandler.finished && state.ctx.scheduled) {
+      await _completeScheduledToolAnswer(state);
+      if (isStopping(state.conversationId) ||
+          !identical(_streamingStates[state.messageId], state)) {
+        return;
+      }
+    }
     state.finishRequestTiming();
     final conversationId = state.conversationId;
     final messageId = state.messageId;

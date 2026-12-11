@@ -51,6 +51,18 @@ void main() {
   });
 
   group('SystemAsrService', () {
+    test('passes the configured pause to native recognition', () async {
+      final backend = _FakeSystemAsrBackend();
+      final service = SystemAsrService(backend: backend);
+      await service.start(
+        pauseFor: const Duration(milliseconds: 2300),
+        onTranscript: (_, _) {},
+        onSoundLevel: (_) {},
+        onError: (_) {},
+      );
+      expect(backend.lastPauseFor, const Duration(milliseconds: 2300));
+      await service.cancel();
+    });
     test(
       'initializes the backend only once, including concurrent callers',
       () async {
@@ -403,7 +415,7 @@ class _FakeSystemAsrBackend implements SystemAsrBackend {
   @override
   Future<void> listen({
     required String? localeId,
-    required Duration listenFor,
+    required Duration? listenFor,
     required Duration pauseFor,
     required SystemAsrTranscriptCallback onTranscript,
     required SystemAsrSoundLevelCallback onSoundLevel,

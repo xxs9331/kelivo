@@ -10,6 +10,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
@@ -70,6 +71,9 @@ class BackgroundRuntime(private val context: Context) {
     private var revision = -1L
     private var serviceStarting = false
     private var blocked = false
+    var voiceConversationActive = false
+        private set
+    private var voiceStartResult: MethodChannel.Result? = null
     private var settings: Map<*, *> = emptyMap<String, Any>()
     private var labels: Map<*, *> = emptyMap<String, Any>()
     var tasks: List<BackgroundTask> = emptyList()
@@ -89,7 +93,43 @@ class BackgroundRuntime(private val context: Context) {
     fun setting(key: String) = settings[key]
     private val scheduledRuns = mutableSetOf<String>()
     val hasScheduledRuns get() = scheduledRuns.isNotEmpty()
-    fun shouldRunService() = ((enabled("androidEnabled") && tasks.isNotEmpty()) || hasScheduledRuns) && !blocked
+    fun shouldRunService() = (voiceConversationActive || (enabled("androidEnabled") && tasks.isNotEmpty()) || hasScheduledRuns) && !blocked
+
+    fun foregroundServiceTypes(): Int {
+        var types = 0
+        if (voiceConversationActive) {
+            types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            if (Build.VERSION.SDK_INT >= 30) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+        if ((enabled("androidEnabled") && tasks.isNotEmpty()) || hasScheduledRuns || types == 0) {
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        }
+        return types
+    }
+
+    fun startVoiceConversation(result: MethodChannel.Result) {
+        if (voiceConversationActive) {
+            result.error("voice_call_busy", "Voice conversation already active", null)
+            return
+        }
+        voiceConversationActive = true
+        blocked = false
+        voiceStartResult = result
+        reconcileService()
+    }
+
+    fun voiceServiceReady() {
+        voiceStartResult?.success(null)
+        voiceStartResult = null
+    }
+
+    fun endVoiceConversation() {
+        if (!voiceConversationActive) return
+        voiceConversationActive = false
+        voiceStartResult?.error("voice_call_cancelled", "Voice conversation ended", null)
+        voiceStartResult = null
+        reconcileService()
+    }
 
     fun beginScheduledRun(id: String) {
         scheduledRuns.add(id)
@@ -202,6 +242,9 @@ class BackgroundRuntime(private val context: Context) {
                     serviceStarting = false
                     blocked = true
                     recordError("foreground_service_start_failed: ${error.message}")
+                    voiceStartResult?.error("voice_service_failed", "Cannot keep voice conversation active", null)
+                    voiceStartResult = null
+                    voiceConversationActive = false
                 }
             }
         } else {
@@ -229,6 +272,10 @@ class BackgroundRuntime(private val context: Context) {
     fun stopTasks(reason: String? = null) {
         val ids = tasks.map { it.id }
         blocked = true
+        if (voiceConversationActive) {
+            endVoiceConversation()
+            (context as? KelivoApplication)?.pcmTtsPlayer?.interruptCall()
+        }
         if (reason != null) recordError(reason)
         (context as? KelivoApplication)?.scheduledTasks?.stopAll(reason ?: "cancelled")
         channel?.invokeMethod(if (reason == null) "cancelTasks" else "interrupted",
@@ -263,11 +310,26 @@ class BackgroundRuntime(private val context: Context) {
         val task = tasks.firstOrNull()
         val title = if (tasks.size > 1) "${tasks.size} ${label("tasks", "Tasks")}" else task?.title ?: "Kelivo"
         val content = task?.detail ?: label("working", "Working")
-        val open = PendingIntent.getActivity(context, 7, openIntent(task?.conversationId ?: ""),
+        val open = PendingIntent.getActivity(context, 7, openIntent(if (voiceConversationActive) "" else task?.conversationId ?: ""),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(context, 8,
             Intent(context, GenerationForegroundService::class.java).setAction(GenerationForegroundService.STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        if (voiceConversationActive) {
+            val hangUp = PendingIntent.getService(context, 9,
+                Intent(context, GenerationForegroundService::class.java).setAction(GenerationForegroundService.STOP_VOICE),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            return NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_background_generation)
+                .setContentTitle(label("voiceCall", "Voice conversation"))
+                .setContentText(label("voiceCallBackground", "Call active · Tap to return"))
+                .setOngoing(true).setOnlyAlertOnce(true).setSilent(true)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setContentIntent(open)
+                .addAction(R.drawable.ic_background_stop, label("hangUp", "End call"), hangUp)
+                .build()
+        }
         if (Build.VERSION.SDK_INT >= 36 && enabled("liveUpdatesEnabled") && canPromote()) {
             val style = Notification.ProgressStyle()
                 .addProgressSegment(Notification.ProgressStyle.Segment(100))
@@ -341,6 +403,12 @@ class BackgroundRuntime(private val context: Context) {
         blocked = true
         serviceStarting = false
         recordError(message)
+        voiceStartResult?.error("voice_service_failed", "Cannot keep voice conversation active", null)
+        voiceStartResult = null
+        if (voiceConversationActive) {
+            endVoiceConversation()
+            (context as? KelivoApplication)?.pcmTtsPlayer?.interruptCall()
+        }
         (context as? KelivoApplication)?.scheduledTasks?.stopAll(message)
         channel?.invokeMethod("statusChanged", null)
     }
