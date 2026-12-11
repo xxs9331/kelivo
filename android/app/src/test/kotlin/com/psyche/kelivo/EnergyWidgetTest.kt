@@ -15,6 +15,41 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = KelivoApplication::class, qualifiers = "zh-rCN")
 class EnergyWidgetTest {
+    @Test fun oneRowWidgetAllowsHorizontalResizeAndKeepsItsContent() {
+        val context = RuntimeEnvironment.getApplication()
+        context.resources.getXml(R.xml.energy_widget_info).use { parser ->
+            while (parser.next() != org.xmlpull.v1.XmlPullParser.START_TAG) { }
+            val attributes = context.resources.obtainAttributes(parser, intArrayOf(android.R.attr.resizeMode))
+            assertEquals(android.appwidget.AppWidgetProviderInfo.RESIZE_HORIZONTAL, attributes.getInt(0, 0))
+            attributes.recycle()
+        }
+        val manager = AppWidgetManager.getInstance(context)
+        val host = shadowOf(manager)
+        val id = host.createWidget(EnergyWidget::class.java, R.layout.energy_widget)
+        EnergyWidget.update(context, JSONObject("""{"conversation":"chat","score":78,"hint":"19:00 开会"}"""))
+        for (width in listOf(250, 320)) {
+            val options = android.os.Bundle().apply {
+                putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, width)
+                putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, width)
+                putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 48)
+                putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 48)
+            }
+            manager.updateAppWidgetOptions(id, options)
+            EnergyWidget().onAppWidgetOptionsChanged(context, manager, id, options)
+            val view = host.getViewFor(id)
+            val density = context.resources.displayMetrics.density
+            view.measure(android.view.View.MeasureSpec.makeMeasureSpec((width * density).toInt(), android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec((48 * density).toInt(), android.view.View.MeasureSpec.EXACTLY))
+            view.layout(0, 0, view.measuredWidth, view.measuredHeight)
+            val score = view.findViewById<TextView>(R.id.energy_score)
+            val hint = view.findViewById<TextView>(R.id.energy_hint)
+            assertEquals("78", score.text.toString())
+            assertEquals("19:00 开会", hint.text.toString())
+            assertTrue(score.measuredHeight <= view.measuredHeight)
+            assertTrue(hint.measuredWidth > 0)
+        }
+    }
+
     @Test fun scoreAndReminderSurviveRefreshAndRejectInvalidUpdates() {
         val context = RuntimeEnvironment.getApplication()
         val manager = shadowOf(AppWidgetManager.getInstance(context))

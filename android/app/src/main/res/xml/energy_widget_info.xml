@@ -1,6 +1,7 @@
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:minWidth="250dp" android:minHeight="40dp"
     android:targetCellWidth="4" android:targetCellHeight="1"
+    android:resizeMode="horizontal"
     android:configure="com.psyche.kelivo.EnergyWidgetSettings" android:widgetFeatures="reconfigurable|configuration_optional"
     android:initialLayout="@layout/energy_widget" android:previewLayout="@layout/energy_widget"
     android:updatePeriodMillis="1800000" android:widgetCategory="home_screen"/>

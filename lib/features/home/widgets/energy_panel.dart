@@ -294,7 +294,7 @@ class _EnergyPanelState extends State<EnergyPanel> {
         ),
         Text(
           week
-              ? (mean?.toStringAsFixed(mean == mean?.roundToDouble() ? 0 : 1) ??
+              ? (mean?.toStringAsFixed(mean == mean.roundToDouble() ? 0 : 1) ??
                     '—')
               : (reading?.score.toString() ??
                     (selected == today ? score?.toString() : null) ??
@@ -483,8 +483,9 @@ class _EnergyChart extends StatelessWidget {
             final points = response?.lineBarSpots;
             if (!event.isInterestedForInteractions ||
                 points == null ||
-                points.isEmpty)
+                points.isEmpty) {
               return;
+            }
             final p = points.first;
             final next = week ? p.x.toInt() : p.spotIndex;
             if (next != selection) select(next);
